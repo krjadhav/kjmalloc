@@ -13,13 +13,10 @@ pub struct Kjmalloc;
 
 unsafe impl GlobalAlloc for Kjmalloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.align() <= 16 {
-            return cffi::native_alloc(layout.size()).cast();
-        }
-        cffi::native_aligned(layout.size(), layout.align()).cast()
+        arena::alloc(layout)
     }
     unsafe fn dealloc(&self, p: *mut u8, _: Layout) {
-        cffi::native_free(p.cast())
+        arena::free(p)
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let p = self.alloc(layout);
@@ -32,9 +29,6 @@ unsafe impl GlobalAlloc for Kjmalloc {
         let Ok(new) = Layout::from_size_align(size, old.align()) else {
             return ptr::null_mut();
         };
-        if old.align() <= 16 {
-            return cffi::native_realloc(p.cast(), size).cast();
-        }
         let q = self.alloc(new);
         if !q.is_null() {
             ptr::copy_nonoverlapping(p, q, size.min(old.size()));
