@@ -24,12 +24,20 @@ Benchmarks use [daanx/mimalloc-bench](https://github.com/daanx/mimalloc-bench) b
 
 ### Running the benchmark
 
-Clone the repo and run:
+**One command, full suite, Linux (Ubuntu/Debian/WSL2):**
+
+```
+curl -sSL https://raw.githubusercontent.com/krjadhav/kjmalloc/main/bench/full-bench.sh | bash
+```
+
+That script installs apt deps, clones this repo + mimalloc-bench side-by-side, patches `bench.sh` to register `kj` as a first-class allocator, runs the upstream `./build-bench-env.sh all` (every comparison allocator + benchmark), locks CPU governor + disables boost for repeatability, then runs `bench.sh --procs=$(nproc) --repeats=3 allt sys mi je tc kj`. Progress streams to stdout and the whole log is teed to `kjmalloc-full-bench-<host>-<date>.log` in the current directory. Expect ~30–60 min install and ~30–90 min for the bench run. Idempotent — re-running skips finished steps.
+
+**Smaller subset** (cfrac, mstress, xmalloc-test, alloc-test, larson, malloc-large, cache-thrash; no Redis/rocksdb/lean build):
 
 ```
 git clone https://github.com/krjadhav/kjmalloc && cd kjmalloc
-bench/setup.sh          # one-time: installs deps, clones mimalloc-bench, builds everything
-REPEATS=5 bench/run.sh  # runs the subset, logs to .local/bench_results/
+bench/setup.sh          # one-time: installs deps, clones mimalloc-bench, builds subset
+REPEATS=5 bench/run.sh  # writes .local/bench_results/<date>-<host>.txt
 ```
 
 Dependencies the setup script installs:
