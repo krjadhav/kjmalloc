@@ -25,6 +25,18 @@ if [ "$(uname -s)" != "Linux" ]; then
   exit 2
 fi
 
+# Warn (hard) when run from a Windows mount under WSL. /mnt/c and friends
+# are NTFS backthrough — 10-100x slower, drop exec bits, and will make
+# build-bench-env.sh take hours or fail.
+case "$(pwd)" in
+  /mnt/[a-z]/*)
+    echo "ERROR: running from a Windows mount ($(pwd))." >&2
+    echo "Move to a WSL-native path first:" >&2
+    echo "  mkdir -p ~/kjbench && cd ~/kjbench && curl -sSL https://raw.githubusercontent.com/krjadhav/kjmalloc/main/bench/full-bench.sh | bash" >&2
+    exit 3
+    ;;
+esac
+
 # ---- 0. Locate working parent dir ---------------------------------------
 # Script might be run via curl|bash (no repo yet) or from inside the repo.
 if [ -f "$(dirname "$0")/../Cargo.toml" ] 2>/dev/null; then
@@ -47,14 +59,16 @@ STAGE "output log:       $LOG"
 # ---- 1. apt deps --------------------------------------------------------
 STAGE "installing apt dependencies (sudo)"
 sudo -v
-sudo apt-get update -qq
-sudo apt-get install -y -qq \
+# apt-get update may print warnings about third-party PPAs with stale keys
+# (gh cli, apt-fast, etc). Those are warnings, not errors; the main Ubuntu
+# repos still update and apt-get install still succeeds.
+sudo apt-get update || true
+sudo apt-get install -y -qq --no-install-recommends \
   build-essential cmake ninja-build git curl wget time pkg-config \
   python3 python3-pip \
   libc6-dev linux-libc-dev \
-  bison flex texinfo autoconf automake libtool \
-  ca-certificates unzip zip \
-  ocaml-nox   # needed by some mimalloc-bench extras; ignore if unavailable
+  bison flex autoconf automake libtool \
+  ca-certificates unzip zip
 
 # ---- 2. Clone repos -----------------------------------------------------
 if [ ! -d "$KJ_DIR" ]; then
