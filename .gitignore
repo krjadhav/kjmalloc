@@ -1,6 +1,7 @@
 /target/
 *.rs.bk
 .DS_Store
+/.local/README.md
 /.local/
 /.claude/
 /.agents/

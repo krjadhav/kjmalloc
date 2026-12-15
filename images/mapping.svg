@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 282" width="900" height="282" font-family="Helvetica Neue, Arial, sans-serif" fill="#153247">
+<title>Where does a 24-byte request go?</title>
+<rect width="900" height="282" rx="14" fill="#f7fafb"/>
+<text x="32" y="39" text-anchor="start" font-size="22" fill="#153247" font-weight="600">Where does a 24-byte request go?</text>
+<text x="32" y="78" text-anchor="start" font-size="18" fill="#096b64" font-weight="400">One 2 MiB mapping</text>
+<rect x="32" y="92" width="49" height="32" rx="5" fill="#096b64"/>
+<rect x="84" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="136" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="188" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="240" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="292" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="344" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="396" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="448" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="500" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="552" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="604" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="656" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="708" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="760" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<rect x="812" y="92" width="49" height="32" rx="5" fill="#d8e9ff"/>
+<text x="32" y="149" text-anchor="start" font-size="16" fill="#153247" font-weight="400">128 pages of 16 KiB each on this Mac. Each rectangle represents eight pages.</text>
+<text x="32" y="188" text-anchor="start" font-size="18" fill="#096b64" font-weight="400">The first 64 bytes, enlarged</text>
+<rect x="32" y="202" width="205" height="42" rx="5" fill="#153247"/>
+<text x="134.5" y="229.0" text-anchor="middle" font-size="17" fill="white" font-weight="500">Block header</text>
+<text x="32" y="266" text-anchor="start" font-size="17" fill="#153247" font-weight="400">0</text>
+<rect x="240" y="202" width="309" height="42" rx="5" fill="#c4eee1"/>
+<text x="394.5" y="229.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">24 bytes requested</text>
+<text x="240" y="266" text-anchor="start" font-size="17" fill="#153247" font-weight="400">16</text>
+<rect x="552" y="202" width="101" height="42" rx="5" fill="#ffe1aa"/>
+<text x="602.5" y="229.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">Unused</text>
+<text x="552" y="266" text-anchor="start" font-size="17" fill="#153247" font-weight="400">40</text>
+<rect x="656" y="202" width="205" height="42" rx="5" fill="#e5eaee"/>
+<text x="758.5" y="229.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">Next space</text>
+<text x="656" y="266" text-anchor="start" font-size="17" fill="#153247" font-weight="400">48</text>
+<text x="864" y="266" text-anchor="end" font-size="17" fill="#153247" font-weight="400">64</text>
+</svg>

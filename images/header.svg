@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 242" width="900" height="242" font-family="Helvetica Neue, Arial, sans-serif" fill="#153247">
+<title>What LLDB found before the vector</title>
+<rect width="900" height="242" rx="14" fill="#f7fafb"/>
+<text x="32" y="39" text-anchor="start" font-size="22" fill="#153247" font-weight="600">What LLDB found before the vector</text>
+<rect x="32" y="95" width="157" height="48" rx="5" fill="#c4eee1"/>
+<text x="110.5" y="125.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">1,048,576</text>
+<text x="32" y="83" text-anchor="start" font-size="17" fill="#153247" font-weight="400">Capacity</text>
+<text x="32" y="166" text-anchor="start" font-size="15" fill="#153247" font-weight="400">+0</text>
+<rect x="192" y="95" width="157" height="48" rx="5" fill="#d8e9ff"/>
+<text x="270.5" y="125.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">NULL</text>
+<text x="192" y="83" text-anchor="start" font-size="17" fill="#153247" font-weight="400">Next</text>
+<text x="192" y="166" text-anchor="start" font-size="15" fill="#153247" font-weight="400">+8</text>
+<rect x="352" y="95" width="157" height="48" rx="5" fill="#ffe1aa"/>
+<text x="430.5" y="125.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">0x4b4a</text>
+<text x="352" y="83" text-anchor="start" font-size="17" fill="#153247" font-weight="400">Magic</text>
+<text x="352" y="166" text-anchor="start" font-size="15" fill="#153247" font-weight="400">+16</text>
+<rect x="512" y="95" width="157" height="48" rx="5" fill="#e5eaee"/>
+<text x="590.5" y="125.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">8 bytes</text>
+<text x="512" y="83" text-anchor="start" font-size="17" fill="#153247" font-weight="400">Padding</text>
+<text x="512" y="166" text-anchor="start" font-size="15" fill="#153247" font-weight="400">+24</text>
+<rect x="672" y="95" width="192" height="48" rx="5" fill="#096b64"/>
+<text x="768.0" y="125.0" text-anchor="middle" font-size="17" fill="white" font-weight="500">Vector data</text>
+<text x="672" y="83" text-anchor="start" font-size="17" fill="#153247" font-weight="400">p</text>
+<text x="672" y="166" text-anchor="start" font-size="15" fill="#153247" font-weight="400">+32</text>
+<text x="32" y="211" text-anchor="start" font-size="18" fill="#153247" font-weight="400">Block at 0x1001a82d0</text>
+<text x="672" y="211" text-anchor="start" font-size="18" fill="#096b64" font-weight="400">p at 0x1001a82f0</text>
+</svg>

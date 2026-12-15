@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 244" width="900" height="244" font-family="Helvetica Neue, Arial, sans-serif" fill="#153247">
+<title>Growing a 24-byte allocation to 48 bytes</title>
+<rect width="900" height="244" rx="14" fill="#f7fafb"/>
+<text x="32" y="39" text-anchor="start" font-size="22" fill="#153247" font-weight="600">Growing a 24-byte allocation to 48 bytes</text>
+<text x="32" y="105" text-anchor="start" font-size="18" fill="#153247" font-weight="400">Old block</text>
+<rect x="165" y="76" width="115" height="46" rx="5" fill="#153247"/>
+<text x="222.5" y="105.0" text-anchor="middle" font-size="17" fill="white" font-weight="500">Header</text>
+<rect x="283" y="76" width="288" height="46" rx="5" fill="#c4eee1"/>
+<text x="427.0" y="105.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">24 bytes copied</text>
+<text x="32" y="191" text-anchor="start" font-size="18" fill="#153247" font-weight="400">New block</text>
+<rect x="165" y="162" width="115" height="46" rx="5" fill="#153247"/>
+<text x="222.5" y="191.0" text-anchor="middle" font-size="17" fill="white" font-weight="500">Header</text>
+<rect x="283" y="162" width="288" height="46" rx="5" fill="#c4eee1"/>
+<text x="427.0" y="191.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">24 bytes copied</text>
+<rect x="574" y="76" width="94" height="46" rx="5" fill="#ffe1aa"/>
+<text x="621.0" y="105.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">Slack</text>
+<rect x="574" y="162" width="290" height="46" rx="5" fill="#e5eaee"/>
+<text x="719.0" y="191.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">24 more bytes</text>
+<text x="283" y="148" text-anchor="start" font-size="16" fill="#096b64" font-weight="400">Copy first, then free the old block</text>
+</svg>

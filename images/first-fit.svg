@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 322" width="900" height="322" font-family="Helvetica Neue, Arial, sans-serif" fill="#153247">
+<title>First fit in the same 160 bytes</title>
+<rect width="900" height="322" rx="14" fill="#f7fafb"/>
+<text x="32" y="39" text-anchor="start" font-size="22" fill="#153247" font-weight="600">First fit in the same 160 bytes</text>
+<text x="32" y="79" text-anchor="start" font-size="18" fill="#096b64" font-weight="400">In memory, in order of allocation</text>
+<rect x="32.0" y="92" width="80.2" height="44" rx="5" fill="#153247"/>
+<text x="72.1" y="120.0" text-anchor="middle" font-size="17" fill="white" font-weight="500">A</text>
+<text x="32.0" y="158" text-anchor="start" font-size="15" fill="#153247" font-weight="400">0</text>
+<rect x="115.2" y="92" width="163.4" height="44" rx="5" fill="#c4eee1"/>
+<text x="196.9" y="120.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">32 bytes</text>
+<text x="115.2" y="158" text-anchor="start" font-size="15" fill="#153247" font-weight="400">16</text>
+<rect x="281.6" y="92" width="80.2" height="44" rx="5" fill="#153247"/>
+<text x="321.70000000000005" y="120.0" text-anchor="middle" font-size="17" fill="white" font-weight="500">B</text>
+<text x="281.6" y="158" text-anchor="start" font-size="15" fill="#153247" font-weight="400">48</text>
+<rect x="364.8" y="92" width="329.8" height="44" rx="5" fill="#d8e9ff"/>
+<text x="529.7" y="120.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">64 bytes</text>
+<text x="364.8" y="158" text-anchor="start" font-size="15" fill="#153247" font-weight="400">64</text>
+<rect x="697.6" y="92" width="80.2" height="44" rx="5" fill="#153247"/>
+<text x="737.7" y="120.0" text-anchor="middle" font-size="17" fill="white" font-weight="500">C</text>
+<text x="697.6" y="158" text-anchor="start" font-size="15" fill="#153247" font-weight="400">128</text>
+<rect x="780.8000000000001" y="92" width="80.2" height="44" rx="5" fill="#ffe1aa"/>
+<text x="820.9000000000001" y="120.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">16</text>
+<text x="780.8000000000001" y="158" text-anchor="start" font-size="15" fill="#153247" font-weight="400">144</text>
+<text x="864" y="158" text-anchor="end" font-size="15" fill="#153247" font-weight="400">160</text>
+<text x="32" y="195" text-anchor="start" font-size="18" fill="#096b64" font-weight="400">After freeing B, then C</text>
+<rect x="32" y="208" width="108" height="38" rx="5" fill="#e5eaee"/>
+<text x="86.0" y="233.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">Head</text>
+<path d="M149 227h31m-7 -6 7 6-7 6" fill="none" stroke="#153247" stroke-width="2"/>
+<rect x="190" y="208" width="224" height="38" rx="5" fill="#ffe1aa"/>
+<text x="302.0" y="233.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">C  ·  16 bytes</text>
+<path d="M423 227h31m-7 -6 7 6-7 6" fill="none" stroke="#153247" stroke-width="2"/>
+<rect x="464" y="208" width="224" height="38" rx="5" fill="#d8e9ff"/>
+<text x="576.0" y="233.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">B  ·  64 bytes</text>
+<path d="M697 227h31m-7 -6 7 6-7 6" fill="none" stroke="#153247" stroke-width="2"/>
+<rect x="742" y="208" width="108" height="38" rx="5" fill="#e5eaee"/>
+<text x="796.0" y="233.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">End</text>
+<rect x="32" y="266" width="108" height="38" rx="5" fill="#e5eaee"/>
+<text x="86.0" y="291.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">Head</text>
+<path d="M149 285h31m-7 -6 7 6-7 6" fill="none" stroke="#153247" stroke-width="2"/>
+<rect x="190" y="266" width="224" height="38" rx="5" fill="#ffe1aa"/>
+<text x="302.0" y="291.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">C  ·  16 bytes</text>
+<path d="M423 285h31m-7 -6 7 6-7 6" fill="none" stroke="#153247" stroke-width="2"/>
+<rect x="464" y="266" width="224" height="38" rx="5" fill="#e5eaee"/>
+<text x="576.0" y="291.0" text-anchor="middle" font-size="17" fill="#153247" font-weight="500">End</text>
+<text x="850" y="291" text-anchor="end" font-size="16" fill="#096b64" font-weight="400">After allocating 24</text>
+</svg>

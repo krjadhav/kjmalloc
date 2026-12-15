@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 304" width="900" height="304" font-family="Helvetica Neue, Arial, sans-serif" fill="#153247">
+<title>What did it cost to reuse those large blocks?</title>
+<rect width="900" height="304" rx="14" fill="#f7fafb"/>
+<text x="32" y="39" text-anchor="start" font-size="22" fill="#153247" font-weight="600">What did it cost to reuse those large blocks?</text>
+<text x="32" y="76" text-anchor="start" font-size="17" fill="#096b64" font-weight="400">malloc-large</text>
+<text x="190" y="76" text-anchor="start" font-size="17" fill="#096b64" font-weight="400">Elapsed time in seconds</text>
+<text x="536" y="76" text-anchor="start" font-size="17" fill="#096b64" font-weight="400">Peak resident memory in MiB</text>
+<text x="32" y="115" text-anchor="start" font-size="17" fill="#153247" font-weight="400">macOS</text>
+<rect x="190" y="94" width="163.65853658536585" height="30" rx="5" fill="#90b4cd"/>
+<text x="364" y="115" text-anchor="start" font-size="17" fill="#153247" font-weight="400">1.65</text>
+<rect x="536" y="94" width="167.17297297297299" height="30" rx="5" fill="#90b4cd"/>
+<text x="713" y="115" text-anchor="start" font-size="17" fill="#153247" font-weight="400">1,014</text>
+<text x="32" y="159" text-anchor="start" font-size="17" fill="#153247" font-weight="600">kjmalloc</text>
+<rect x="190" y="138" width="28.76422764227642" height="30" rx="5" fill="#096b64"/>
+<text x="229" y="159" text-anchor="start" font-size="17" fill="#153247" font-weight="400">0.29</text>
+<rect x="536" y="138" width="244.0" height="30" rx="5" fill="#096b64"/>
+<text x="790" y="159" text-anchor="start" font-size="17" fill="#153247" font-weight="400">1,480</text>
+<text x="32" y="203" text-anchor="start" font-size="17" fill="#153247" font-weight="400">mimalloc</text>
+<rect x="190" y="182" width="19.837398373983742" height="30" rx="5" fill="#90b4cd"/>
+<text x="220" y="203" text-anchor="start" font-size="17" fill="#153247" font-weight="400">0.20</text>
+<rect x="536" y="182" width="98.0945945945946" height="30" rx="5" fill="#90b4cd"/>
+<text x="644" y="203" text-anchor="start" font-size="17" fill="#153247" font-weight="400">595</text>
+<text x="32" y="247" text-anchor="start" font-size="17" fill="#153247" font-weight="400">jemalloc</text>
+<rect x="190" y="226" width="244.0" height="30" rx="5" fill="#90b4cd"/>
+<text x="444" y="247" text-anchor="start" font-size="17" fill="#153247" font-weight="400">2.46</text>
+<rect x="536" y="226" width="70.56216216216217" height="30" rx="5" fill="#90b4cd"/>
+<text x="617" y="247" text-anchor="start" font-size="17" fill="#153247" font-weight="400">428</text>
+<text x="32" y="286" text-anchor="start" font-size="16" fill="#153247" font-weight="400">Medians of three runs per allocator on an Apple M3 Max. Both scales start at zero.</text>
+</svg>
