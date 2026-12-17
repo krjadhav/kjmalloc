@@ -1,5 +1,11 @@
-//! First-fit arena. Every mutation of the allocation cursor or free list
-//! takes the same lock. Published mappings remain valid for the process.
+//! First-fit arena with size-segregated free lists for small blocks.
+//! Freed blocks of at most `MAX_BINNED` bytes go on a list for their exact
+//! capacity, so a small request checks bin heads (smallest sufficient
+//! first) instead of walking past every unsuitable free block. Larger
+//! blocks keep the single first-fit list. Every mutation of the cursor or
+//! the free lists takes the same lock, so this shortens the search under
+//! the lock but does not reduce lock contention. Published mappings remain
+//! valid for the process.
 //!
 //! The lock is a raw spinlock, not `std::sync::Mutex`: std's Mutex lazily
 //! heap-allocates its inner pthread mutex on first lock (OnceBox), so an
@@ -14,6 +20,10 @@ use std::{
 };
 
 const CHUNK: usize = 2 << 20;
+/// Capacities are multiples of 16, so bin `capacity / 16` holds exactly the
+/// blocks of that capacity. Bin 0 is unused (minimum capacity is 16).
+const MAX_BINNED: usize = 1024;
+const BINS: usize = MAX_BINNED / 16 + 1;
 
 struct Lock(AtomicBool);
 impl Lock {
@@ -46,6 +56,7 @@ struct Block {
 
 struct Arena {
     free: *mut Block,
+    bins: [*mut Block; BINS],
     cursor: *mut u8,
     remaining: usize,
 }
@@ -58,6 +69,7 @@ struct SharedArena(UnsafeCell<Arena>);
 unsafe impl Sync for SharedArena {}
 static ARENA: SharedArena = SharedArena(UnsafeCell::new(Arena {
     free: ptr::null_mut(),
+    bins: [ptr::null_mut(); BINS],
     cursor: ptr::null_mut(),
     remaining: 0,
 }));
@@ -68,6 +80,22 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
     let arena = &mut *ARENA.0.get();
     let size = layout.size().max(1).next_multiple_of(16);
     let align = layout.align().max(16);
+    if size <= MAX_BINNED {
+        // Smallest sufficient bin first. A head block with the wrong
+        // alignment for an over-aligned request is left in place; the
+        // request falls through to larger bins, the general list, or the
+        // cursor.
+        for bin in &mut arena.bins[size / 16..] {
+            let block = *bin;
+            if !block.is_null() {
+                let data = block.add(1).cast::<u8>();
+                if data.addr() % align == 0 {
+                    *bin = (*block).next;
+                    return data;
+                }
+            }
+        }
+    }
     let mut link = &raw mut arena.free;
     while !(*link).is_null() {
         let block = *link;
@@ -127,6 +155,14 @@ pub unsafe fn free(p: *mut u8) {
     let _guard = LOCK.lock();
     let arena = &mut *ARENA.0.get();
     let block = p.cast::<Block>().sub(1);
-    (*block).next = arena.free;
-    arena.free = block;
+    let capacity = (*block).capacity;
+    debug_assert_eq!(capacity % 16, 0);
+    if capacity <= MAX_BINNED {
+        let bin = &mut arena.bins[capacity / 16];
+        (*block).next = *bin;
+        *bin = block;
+    } else {
+        (*block).next = arena.free;
+        arena.free = block;
+    }
 }
