@@ -29,6 +29,10 @@ unsafe impl GlobalAlloc for Kjmalloc {
         let Ok(new) = Layout::from_size_align(size, old.align()) else {
             return ptr::null_mut();
         };
+        // `p` already satisfies `old.align()`, which is the new alignment.
+        if arena::realloc_in_place(p, size) {
+            return p;
+        }
         let q = self.alloc(new);
         if !q.is_null() {
             ptr::copy_nonoverlapping(p, q, size.min(old.size()));
@@ -96,6 +100,57 @@ mod tests {
             for (p, layout) in blocks {
                 Kjmalloc.dealloc(p, layout);
             }
+        }
+    }
+    #[test]
+    fn realloc_within_capacity_stays_in_place() {
+        // Sizes above the binned range (and above every other test's
+        // blocks) so the capacity is exactly the requested size, not a
+        // larger reused block, regardless of test order.
+        unsafe {
+            // Over-aligned shrink stays put and keeps its alignment.
+            let l = Layout::from_size_align(6000, 1024).unwrap();
+            let p = Kjmalloc.alloc(l);
+            assert!(!p.is_null());
+            assert_eq!(p as usize % 1024, 0);
+            let q = Kjmalloc.realloc(p, l, 3000);
+            assert_eq!(q, p);
+            Kjmalloc.dealloc(q, Layout::from_size_align(3000, 1024).unwrap());
+
+            // Shrink, then regrow within the original capacity: same
+            // pointer both times, contents preserved.
+            let l = Layout::from_size_align(6000, 16).unwrap();
+            let p = Kjmalloc.alloc(l);
+            assert!(!p.is_null());
+            for i in 0..6000 {
+                *p.add(i) = (i % 251) as u8;
+            }
+            let q = Kjmalloc.realloc(p, l, 2000);
+            assert_eq!(q, p);
+            assert!((0..2000).all(|i| *q.add(i) == (i % 251) as u8));
+            let r = Kjmalloc.realloc(q, Layout::from_size_align(2000, 16).unwrap(), 6000);
+            assert_eq!(r, p);
+            assert!((0..2000).all(|i| *r.add(i) == (i % 251) as u8));
+
+            // Growing beyond capacity moves and copies.
+            let s = Kjmalloc.realloc(r, l, 24000);
+            assert!(!s.is_null());
+            assert_ne!(s, p);
+            assert!((0..6000).all(|i| *s.add(i) == (i % 251) as u8));
+            Kjmalloc.dealloc(s, Layout::from_size_align(24000, 16).unwrap());
+
+            // A far shrink (capacity over 4x the new size) also moves, so
+            // the large block returns to the free list instead of being
+            // pinned by a small allocation.
+            let l = Layout::from_size_align(16000, 16).unwrap();
+            let p = Kjmalloc.alloc(l);
+            assert!(!p.is_null());
+            p.write_bytes(0x7e, 16000);
+            let q = Kjmalloc.realloc(p, l, 2000);
+            assert!(!q.is_null());
+            assert_ne!(q, p);
+            assert!((0..2000).all(|i| *q.add(i) == 0x7e));
+            Kjmalloc.dealloc(q, Layout::from_size_align(2000, 16).unwrap());
         }
     }
     #[test]

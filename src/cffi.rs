@@ -31,6 +31,9 @@ pub unsafe extern "C" fn kj_realloc(p: *mut c_void, n: usize) -> *mut c_void {
         kj_free(p);
         return ptr::null_mut();
     }
+    if arena::realloc_in_place(p.cast(), n) {
+        return p;
+    }
     let q = kj_malloc(n);
     if !q.is_null() {
         ptr::copy_nonoverlapping(p, q, n.min(arena::capacity(p.cast())));

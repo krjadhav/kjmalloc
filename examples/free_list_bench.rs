@@ -12,6 +12,10 @@
 //!   16..=64-byte blocks, then allocate 512 bytes 2,048 times. This
 //!   isolates the cost of walking past unsuitable free blocks; it is a
 //!   search-cost measurement, not a claim about general throughput.
+//! - `realloc_small` / `realloc_large`: one block repeatedly shrunk and
+//!   regrown within its original capacity (512<->128 and 8192<->4096).
+//!   Every realloc could be satisfied in place; the cost measured is
+//!   whatever the allocator does instead (alloc + copy + free, or not).
 use kjmalloc::Kjmalloc;
 use std::alloc::{GlobalAlloc, Layout};
 use std::time::Instant;
@@ -110,6 +114,33 @@ fn main() {
         );
         for p in got {
             Kjmalloc.dealloc(p, layout(512));
+        }
+
+        // --- realloc within capacity ---
+        // Shrink then regrow one block; the regrown size never exceeds
+        // the capacity of the original allocation.
+        for (name, big, small, iters) in [
+            ("realloc_small", 512usize, 128usize, 200_000usize),
+            ("realloc_large", 8192, 4096, 50_000),
+        ] {
+            let mut p = Kjmalloc.alloc(layout(big));
+            assert!(!p.is_null());
+            p.write_bytes(0x5a, big);
+            let start = Instant::now();
+            for _ in 0..iters {
+                p = Kjmalloc.realloc(p, layout(big), small);
+                assert!(!p.is_null());
+                assert_eq!(*p, 0x5a);
+                p = Kjmalloc.realloc(p, layout(small), big);
+                assert!(!p.is_null());
+                checksum = checksum.wrapping_add(p as u64);
+            }
+            let elapsed = start.elapsed();
+            println!(
+                "{name}_ns_per_realloc={:.1}",
+                elapsed.as_nanos() as f64 / (2 * iters) as f64
+            );
+            Kjmalloc.dealloc(p, layout(big));
         }
     }
     println!("checksum={checksum:#x}");

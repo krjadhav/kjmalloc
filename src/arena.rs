@@ -144,12 +144,30 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
     data
 }
 
-#[cfg(feature = "preload")]
 pub unsafe fn capacity(p: *mut u8) -> usize {
     let block = p.cast::<Block>().sub(1);
     #[cfg(debug_assertions)]
     debug_assert_eq!((*block).magic, 0x4b4a);
     (*block).capacity
+}
+/// Whether `realloc(p, size)` can keep the existing block: the new size
+/// fits the block's capacity and the capacity is at most 4x the new size.
+/// The bound is the fragmentation trade-off: without splitting, an
+/// in-place shrink pins the whole block, so a far shrink (say 8192 -> 16)
+/// moves instead and returns the large block to the free list, at the
+/// cost of one copy of the small new size. Capacity never changes while
+/// a block is live, so this needs no lock and no bookkeeping update;
+/// `free` later bins the block by its (unchanged) capacity. The caller
+/// must keep the original alignment, which realloc does by contract.
+pub unsafe fn realloc_in_place(p: *mut u8, size: usize) -> bool {
+    let capacity = capacity(p);
+    if size > capacity {
+        return false;
+    }
+    // size <= capacity, a multiple of 16, so this cannot overflow and
+    // the rounded size is at most capacity.
+    let need = size.max(1).next_multiple_of(16);
+    capacity <= need.saturating_mul(4)
 }
 pub unsafe fn free(p: *mut u8) {
     let _guard = LOCK.lock();
