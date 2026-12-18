@@ -19,11 +19,7 @@ unsafe impl GlobalAlloc for Kjmalloc {
         arena::free(p)
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = self.alloc(layout);
-        if !p.is_null() {
-            p.write_bytes(0, layout.size());
-        }
-        p
+        arena::alloc_zeroed(layout)
     }
     unsafe fn realloc(&self, p: *mut u8, old: Layout, size: usize) -> *mut u8 {
         let Ok(new) = Layout::from_size_align(size, old.align()) else {
@@ -160,6 +156,34 @@ mod tests {
             let p = Kjmalloc.alloc_zeroed(l);
             assert_eq!(p.cast::<u64>().read(), 0);
             Kjmalloc.dealloc(p, l);
+        }
+    }
+    #[test]
+    fn alloc_zeroed_fresh_and_reused_dirty_blocks_are_zero() {
+        // Sizes far above every other test's blocks, so no freed block
+        // from another test can satisfy them: the first allocation must
+        // come from fresh cursor memory, and the dirty block freed here
+        // is the one `alloc_zeroed` reuses. The final blocks are
+        // deliberately leaked: freeing a block this large would put it
+        // at the head of the general free list, where another test's
+        // allocation would take it and see the wrong capacity.
+        unsafe {
+            // Fresh: never handed out before, zero without a memset.
+            let l = Layout::from_size_align(262_144, 16).unwrap();
+            let p = Kjmalloc.alloc_zeroed(l);
+            assert!(!p.is_null());
+            assert!((0..262_144).all(|i| *p.add(i) == 0));
+
+            // Reused: dirty every byte, free, and require the same
+            // block back fully zeroed (the memset must not be skipped).
+            let l = Layout::from_size_align(131_072, 16).unwrap();
+            let p = Kjmalloc.alloc(l);
+            assert!(!p.is_null());
+            p.write_bytes(0xa5, 131_072);
+            Kjmalloc.dealloc(p, l);
+            let q = Kjmalloc.alloc_zeroed(l);
+            assert_eq!(q, p);
+            assert!((0..131_072).all(|i| *q.add(i) == 0));
         }
     }
 }

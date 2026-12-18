@@ -76,6 +76,28 @@ static ARENA: SharedArena = SharedArena(UnsafeCell::new(Arena {
 static LOCK: Lock = Lock(AtomicBool::new(false));
 
 pub unsafe fn alloc(layout: Layout) -> *mut u8 {
+    alloc_inner(layout).0
+}
+
+/// `alloc`, but the returned memory is zeroed. A block reused from a bin
+/// or the general free list may hold a previous owner's bytes, so it is
+/// memset. A block carved from the cursor is not: cursor memory comes
+/// from anonymous private `mmap` (kernel-zeroed), the cursor only ever
+/// advances within a mapping, and an abandoned chunk tail is never
+/// revisited, so cursor memory has never been handed out or written.
+/// Skipping the memset also defers the page faults to first touch,
+/// which is the point of large `calloc`s.
+pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+    let (p, fresh) = alloc_inner(layout);
+    if !p.is_null() && !fresh {
+        p.write_bytes(0, layout.size());
+    }
+    p
+}
+
+/// Returns the block and whether it is fresh cursor memory (see
+/// `alloc_zeroed`) as opposed to a reused free block.
+unsafe fn alloc_inner(layout: Layout) -> (*mut u8, bool) {
     let _guard = LOCK.lock();
     let arena = &mut *ARENA.0.get();
     let size = layout.size().max(1).next_multiple_of(16);
@@ -91,7 +113,7 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
                 let data = block.add(1).cast::<u8>();
                 if data.addr() % align == 0 {
                     *bin = (*block).next;
-                    return data;
+                    return (data, false);
                 }
             }
         }
@@ -102,7 +124,7 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
         let data = block.add(1).cast::<u8>();
         if (*block).capacity >= size && data.addr() % align == 0 {
             *link = (*block).next;
-            return data;
+            return (data, false);
         }
         link = &raw mut (*block).next;
     }
@@ -112,7 +134,7 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
         .and_then(|n| n.checked_add(align - 1))
         .filter(|&n| n <= isize::MAX as usize)
     else {
-        return ptr::null_mut();
+        return (ptr::null_mut(), false);
     };
     if arena.remaining < need {
         let len = CHUNK.max(need);
@@ -125,7 +147,7 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
             0,
         );
         if base == libc::MAP_FAILED {
-            return ptr::null_mut();
+            return (ptr::null_mut(), false);
         }
         arena.cursor = base.cast();
         arena.remaining = len;
@@ -141,7 +163,7 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
     });
     arena.cursor = data.add(size);
     arena.remaining -= offset + size;
-    data
+    (data, true)
 }
 
 pub unsafe fn capacity(p: *mut u8) -> usize {

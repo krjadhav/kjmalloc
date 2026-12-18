@@ -16,6 +16,14 @@
 //!   regrown within its original capacity (512<->128 and 8192<->4096).
 //!   Every realloc could be satisfied in place; the cost measured is
 //!   whatever the allocator does instead (alloc + copy + free, or not).
+//! - `calloc_reused`: `alloc_zeroed` 4 KiB, dirty the ends, free, repeat.
+//!   The same block is reused, so it must be re-zeroed every time.
+//! - `calloc_fresh`: `alloc_zeroed` 64 KiB 1,024 times without freeing.
+//!   No earlier scenario frees a block that large, so every allocation
+//!   comes from fresh mmap-backed cursor memory (already zero). The
+//!   data is not touched inside the timed loop, so this measures the
+//!   cost `alloc_zeroed` itself pays (memset + page faults), not the
+//!   deferred fault cost when the caller first touches the memory.
 use kjmalloc::Kjmalloc;
 use std::alloc::{GlobalAlloc, Layout};
 use std::time::Instant;
@@ -141,6 +149,49 @@ fn main() {
                 elapsed.as_nanos() as f64 / (2 * iters) as f64
             );
             Kjmalloc.dealloc(p, layout(big));
+        }
+
+        // --- calloc / alloc_zeroed ---
+        // Reused: one 4 KiB block cycled through free; it is dirty on
+        // every reuse and must come back zeroed.
+        let iters = 50_000usize;
+        let start = Instant::now();
+        for _ in 0..iters {
+            let p = Kjmalloc.alloc_zeroed(layout(4096));
+            assert!(!p.is_null());
+            assert_eq!(*p, 0);
+            assert_eq!(*p.add(4095), 0);
+            *p = 0xa5;
+            *p.add(4095) = 0xa5;
+            checksum = checksum.wrapping_add(p as u64);
+            Kjmalloc.dealloc(p, layout(4096));
+        }
+        println!(
+            "calloc_reused_ns_per_op={:.1}",
+            start.elapsed().as_nanos() as f64 / iters as f64
+        );
+
+        // Fresh: 64 KiB blocks, never freed during the loop, larger
+        // than any block freed above, so none can be a reuse.
+        let iters = 1_024usize;
+        let mut fresh: Vec<*mut u8> = Vec::with_capacity(iters);
+        let start = Instant::now();
+        for _ in 0..iters {
+            let p = Kjmalloc.alloc_zeroed(layout(65_536));
+            assert!(!p.is_null());
+            checksum = checksum.wrapping_add(p as u64);
+            fresh.push(p);
+        }
+        println!(
+            "calloc_fresh_ns_per_op={:.1}",
+            start.elapsed().as_nanos() as f64 / iters as f64
+        );
+        // Verify (outside the timed loop) that fresh blocks are zero.
+        for &p in &fresh {
+            assert!((0..65_536).all(|j| *p.add(j) == 0));
+        }
+        for p in fresh {
+            Kjmalloc.dealloc(p, layout(65_536));
         }
     }
     println!("checksum={checksum:#x}");
