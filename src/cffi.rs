@@ -46,11 +46,9 @@ pub unsafe extern "C" fn kj_calloc(n: usize, s: usize) -> *mut c_void {
     let Some(size) = n.checked_mul(s) else {
         return ptr::null_mut();
     };
-    let p = kj_malloc(size);
-    if !p.is_null() {
-        p.write_bytes(0, size)
-    }
-    p
+    // Same fresh-memory memset skip as `alloc_zeroed`.
+    Layout::from_size_align(size.max(1), 16)
+        .map_or(ptr::null_mut(), |l| arena::alloc_zeroed(l).cast())
 }
 #[no_mangle]
 pub unsafe extern "C" fn kj_posix_memalign(out: *mut *mut c_void, a: usize, n: usize) -> i32 {
