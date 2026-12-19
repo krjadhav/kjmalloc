@@ -186,4 +186,60 @@ mod tests {
             assert!((0..131_072).all(|i| *q.add(i) == 0));
         }
     }
+    #[test]
+    fn oversized_free_block_is_split_on_reuse() {
+        // Far larger than every other test's blocks, so the freed block
+        // is the only one that can satisfy the allocations below and
+        // they must be carved from it (a parallel test may split off a
+        // piece first, hence "inside the range", not exact addresses;
+        // the other tests' total large allocations are well under the
+        // 4 MiB, so the remainder cannot run out). Without splitting,
+        // the first 2 KiB allocation would consume the whole block and
+        // the rest would land outside the range.
+        unsafe {
+            let big = Layout::from_size_align(4 * 1024 * 1024, 16).unwrap();
+            let base = Kjmalloc.alloc(big);
+            assert!(!base.is_null());
+            Kjmalloc.dealloc(base, big);
+            let in_range = |p: *mut u8, size: usize| {
+                (base as usize..base as usize + big.size()).contains(&(p as usize))
+                    && p as usize + size <= base as usize + big.size()
+            };
+
+            let small = Layout::from_size_align(2048, 16).unwrap();
+            let p = Kjmalloc.alloc(small);
+            assert!(!p.is_null() && in_range(p, 2048));
+            assert_eq!(p as usize % 16, 0);
+            p.write_bytes(0x11, 2048);
+
+            // The split remainder is reusable immediately, does not
+            // overlap the live front block, and writing it (and the
+            // next split header beside it) leaves the front intact.
+            let q = Kjmalloc.alloc(small);
+            assert!(!q.is_null() && in_range(q, 2048));
+            assert_eq!(q as usize % 16, 0);
+            assert!(q as usize + 2048 <= p as usize || p as usize + 2048 <= q as usize);
+            q.write_bytes(0x22, 2048);
+            assert!((0..2048).all(|i| *p.add(i) == 0x11));
+            assert!((0..2048).all(|i| *q.add(i) == 0x22));
+
+            // The remainder also serves a large request, still inside
+            // the original block, without disturbing the small ones.
+            let large = Layout::from_size_align(512 * 1024, 16).unwrap();
+            let r = Kjmalloc.alloc(large);
+            assert!(!r.is_null() && in_range(r, 512 * 1024));
+            r.write_bytes(0x33, 512 * 1024);
+            assert!((0..2048).all(|i| *p.add(i) == 0x11));
+            assert!((0..2048).all(|i| *q.add(i) == 0x22));
+
+            // Consume the leftover remainder whole (3 MiB is over a
+            // quarter of it, so it is not split again) and leak
+            // everything: leaving a multi-MiB block on the general
+            // free list would let another test's allocation take it
+            // and see an unexpected capacity.
+            let rest = Layout::from_size_align(3 * 1024 * 1024, 16).unwrap();
+            let s = Kjmalloc.alloc(rest);
+            assert!(!s.is_null());
+        }
+    }
 }

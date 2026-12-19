@@ -24,6 +24,17 @@
 //!   data is not touched inside the timed loop, so this measures the
 //!   cost `alloc_zeroed` itself pays (memset + page faults), not the
 //!   deferred fault cost when the caller first touches the memory.
+//! - `split_reuse`: free one touched 16 MiB block, then allocate 4,096
+//!   live 2 KiB blocks (8 MiB live). 2 KiB is above the binned range,
+//!   so every allocation searches the general free list, whose head is
+//!   the freed 16 MiB block. If oversized blocks are consumed whole,
+//!   only the first allocation lands inside the freed block and the
+//!   rest come from other free blocks or fresh cursor memory; if they
+//!   are split on reuse, all 4,096 are carved from it and the remainder
+//!   stays free. Reports how many landed inside, the address span of
+//!   the live blocks, and ns/alloc. The count/span are the
+//!   fragmentation measurement; the timing only checks that splitting
+//!   does not make the allocation path itself slower.
 use kjmalloc::Kjmalloc;
 use std::alloc::{GlobalAlloc, Layout};
 use std::time::Instant;
@@ -192,6 +203,45 @@ fn main() {
         }
         for p in fresh {
             Kjmalloc.dealloc(p, layout(65_536));
+        }
+
+        // --- split oversized free blocks on reuse ---
+        // Larger than any block freed above, so it comes from the
+        // cursor; touched so its pages are resident, then freed to the
+        // head of the general free list.
+        let big_size = 16 * 1024 * 1024usize;
+        let big = Kjmalloc.alloc(layout(big_size));
+        assert!(!big.is_null());
+        big.write_bytes(0x5a, big_size);
+        Kjmalloc.dealloc(big, layout(big_size));
+        let iters = 4_096usize;
+        let mut smalls: Vec<*mut u8> = Vec::with_capacity(iters);
+        let start = Instant::now();
+        for _ in 0..iters {
+            let p = Kjmalloc.alloc(layout(2048));
+            assert!(!p.is_null());
+            *p = 0xa5;
+            *p.add(2047) = 0xa5;
+            checksum = checksum.wrapping_add(p as u64);
+            smalls.push(p);
+        }
+        println!(
+            "split_reuse_ns_per_alloc={:.1}",
+            start.elapsed().as_nanos() as f64 / iters as f64
+        );
+        let inside = smalls
+            .iter()
+            .filter(|&&p| (big as usize..big as usize + big_size).contains(&(p as usize)))
+            .count();
+        let lo = smalls.iter().map(|&p| p as usize).min().unwrap();
+        let hi = smalls.iter().map(|&p| p as usize + 2048).max().unwrap();
+        println!("split_reuse_inside={inside}/{iters}");
+        println!("split_reuse_span_kib={}", (hi - lo) / 1024);
+        // Contents of every live block must survive its neighbours'
+        // allocations (a split writes a new header next to live data).
+        assert!(smalls.iter().all(|&p| *p == 0xa5 && *p.add(2047) == 0xa5));
+        for p in smalls {
+            Kjmalloc.dealloc(p, layout(2048));
         }
     }
     println!("checksum={checksum:#x}");

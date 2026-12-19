@@ -2,7 +2,9 @@
 //! Freed blocks of at most `MAX_BINNED` bytes go on a list for their exact
 //! capacity, so a small request checks bin heads (smallest sufficient
 //! first) instead of walking past every unsuitable free block. Larger
-//! blocks keep the single first-fit list. Every mutation of the cursor or
+//! blocks keep the single first-fit list, and a block at least 4x the
+//! request is split on reuse so a small allocation does not pin a huge
+//! freed block whole. Every mutation of the cursor or
 //! the free lists takes the same lock, so this shortens the search under
 //! the lock but does not reduce lock contention. Published mappings remain
 //! valid for the process.
@@ -124,6 +126,42 @@ unsafe fn alloc_inner(layout: Layout) -> (*mut u8, bool) {
         let data = block.add(1).cast::<u8>();
         if (*block).capacity >= size && data.addr() % align == 0 {
             *link = (*block).next;
+            // Split a block at least 4x the request (the same bound
+            // `realloc_in_place` uses for pinning waste): the front
+            // `size` bytes are handed out and the remainder goes back
+            // on a free list instead of being pinned by this
+            // allocation. Capacity, `size` and the header are all
+            // multiples of 16 and `data` is 16-aligned, so the
+            // remainder's data is 16-aligned and its capacity a
+            // multiple of 16; an over-aligned future request simply
+            // skips it via the alignment check above, as with any
+            // reused block. There is no coalescing, so splitting is
+            // one-way — the 4x bound keeps near-fits whole, preserving
+            // their capacity for a later large request or in-place
+            // regrow. The remainder must hold a header plus the
+            // minimum 16-byte capacity to be viable at all.
+            let capacity = (*block).capacity;
+            let header = size_of::<Block>();
+            if capacity / 4 >= size && capacity - size >= header + 16 {
+                let rest = data.add(size).cast::<Block>();
+                let rest_capacity = capacity - size - header;
+                debug_assert_eq!(rest_capacity % 16, 0);
+                rest.write(Block {
+                    capacity: rest_capacity,
+                    next: ptr::null_mut(),
+                    #[cfg(debug_assertions)]
+                    magic: 0x4b4a,
+                });
+                (*block).capacity = size;
+                if rest_capacity <= MAX_BINNED {
+                    let bin = &mut arena.bins[rest_capacity / 16];
+                    (*rest).next = *bin;
+                    *bin = rest;
+                } else {
+                    (*rest).next = arena.free;
+                    arena.free = rest;
+                }
+            }
             return (data, false);
         }
         link = &raw mut (*block).next;
