@@ -35,6 +35,18 @@
 //!   the live blocks, and ns/alloc. The count/span are the
 //!   fragmentation measurement; the timing only checks that splitting
 //!   does not make the allocation path itself slower.
+//! - `realloc_far_shrink`: 128 live 1 MiB blocks (larger than any block
+//!   freed above, so they come from the cursor) each shrunk to 64 KiB,
+//!   a 16x shrink. Reports ns/realloc and how many stayed at the same
+//!   address: a moving shrink pays alloc + 64 KiB copy + free, a
+//!   splitting shrink pays neither and returns the remainder to a free
+//!   list. Afterwards 128 512 KiB allocations check that the returned
+//!   space (split remainders, or the freed whole blocks if it moved) is
+//!   reusable inside the original ranges without overlapping the shrunk
+//!   blocks. Runs after `calloc_fresh` (whose no-large-free-block
+//!   assumption it would break) and leaks its blocks; `split_reuse`
+//!   is unaffected because its freed 16 MiB block goes to the head of
+//!   the general list and every split remainder stays at the head.
 use kjmalloc::Kjmalloc;
 use std::alloc::{GlobalAlloc, Layout};
 use std::time::Instant;
@@ -204,6 +216,61 @@ fn main() {
         for p in fresh {
             Kjmalloc.dealloc(p, layout(65_536));
         }
+
+        // --- realloc far shrink ---
+        let (big_size, small_size, iters) = (1024 * 1024usize, 64 * 1024usize, 128usize);
+        let mut blocks: Vec<*mut u8> = (0..iters)
+            .map(|_| {
+                let p = Kjmalloc.alloc(layout(big_size));
+                assert!(!p.is_null());
+                p.write_bytes(0x5a, small_size);
+                p
+            })
+            .collect();
+        let originals = blocks.clone();
+        let start = Instant::now();
+        for p in &mut blocks {
+            *p = Kjmalloc.realloc(*p, layout(big_size), small_size);
+            assert!(!p.is_null());
+            checksum = checksum.wrapping_add(*p as u64);
+        }
+        println!(
+            "realloc_far_shrink_ns_per_realloc={:.1}",
+            start.elapsed().as_nanos() as f64 / iters as f64
+        );
+        let stayed = blocks
+            .iter()
+            .zip(&originals)
+            .filter(|(p, o)| p == o)
+            .count();
+        println!("realloc_far_shrink_stayed={stayed}/{iters}");
+        // Contents of every shrunk block must survive.
+        assert!(blocks
+            .iter()
+            .all(|&p| (0..small_size).all(|j| *p.add(j) == 0x5a)));
+        // The space the shrink returned must be reusable: 512 KiB
+        // allocations land inside the original 1 MiB ranges and do not
+        // overlap any live shrunk block.
+        let reuse_size = 512 * 1024usize;
+        let mut inside = 0usize;
+        for _ in 0..iters {
+            let p = Kjmalloc.alloc(layout(reuse_size));
+            assert!(!p.is_null());
+            *p = 0xa5;
+            *p.add(reuse_size - 1) = 0xa5;
+            checksum = checksum.wrapping_add(p as u64);
+            if originals.iter().any(|&o| {
+                (o as usize..o as usize + big_size).contains(&(p as usize))
+                    && p as usize + reuse_size <= o as usize + big_size
+            }) {
+                inside += 1;
+            }
+            assert!(blocks.iter().all(|&q| {
+                p as usize + reuse_size <= q as usize || q as usize + small_size <= p as usize
+            }));
+        }
+        println!("realloc_far_shrink_reuse_inside={inside}/{iters}");
+        // Leaked deliberately (see the scenario note above).
 
         // --- split oversized free blocks on reuse ---
         // Larger than any block freed above, so it comes from the

@@ -135,16 +135,17 @@ mod tests {
             assert!((0..6000).all(|i| *s.add(i) == (i % 251) as u8));
             Kjmalloc.dealloc(s, Layout::from_size_align(24000, 16).unwrap());
 
-            // A far shrink (capacity over 4x the new size) also moves, so
-            // the large block returns to the free list instead of being
-            // pinned by a small allocation.
+            // A far shrink (capacity over 4x the new size) stays in
+            // place by splitting: same pointer, contents preserved,
+            // and the remainder returns to a free list instead of
+            // being pinned by the small allocation (covered directly
+            // by `realloc_far_shrink_splits_in_place`).
             let l = Layout::from_size_align(16000, 16).unwrap();
             let p = Kjmalloc.alloc(l);
             assert!(!p.is_null());
             p.write_bytes(0x7e, 16000);
             let q = Kjmalloc.realloc(p, l, 2000);
-            assert!(!q.is_null());
-            assert_ne!(q, p);
+            assert_eq!(q, p);
             assert!((0..2000).all(|i| *q.add(i) == 0x7e));
             Kjmalloc.dealloc(q, Layout::from_size_align(2000, 16).unwrap());
         }
@@ -240,6 +241,61 @@ mod tests {
             let rest = Layout::from_size_align(3 * 1024 * 1024, 16).unwrap();
             let s = Kjmalloc.alloc(rest);
             assert!(!s.is_null());
+        }
+    }
+    #[test]
+    fn realloc_far_shrink_splits_in_place() {
+        // Far larger than every other test's blocks, so the capacity is
+        // exactly the requested size and the split remainder is the
+        // only block that can serve the 1 MiB allocation below (a
+        // parallel test may split off a piece of the remainder first,
+        // hence "inside the range", not an exact address; the other
+        // tests' total large allocations are well under the 8 MiB, so
+        // the remainder cannot run out). Everything large is leaked:
+        // freeing it would put a multi-MiB block on the general free
+        // list where another test's allocation could take it and see
+        // an unexpected capacity or address range.
+        unsafe {
+            let big = Layout::from_size_align(8 * 1024 * 1024, 16).unwrap();
+            let base = Kjmalloc.alloc(big);
+            assert!(!base.is_null());
+            for i in 0..2048 {
+                *base.add(i) = (i % 251) as u8;
+            }
+
+            // Far shrink (4096x): same pointer, contents intact, no copy.
+            let q = Kjmalloc.realloc(base, big, 2048);
+            assert_eq!(q, base);
+            assert!((0..2048).all(|i| *q.add(i) == (i % 251) as u8));
+
+            // The split remainder is reusable immediately, inside the
+            // original range, 16-aligned, and does not overlap the
+            // live shrunken block; writing it (and the next split
+            // header beside it) leaves the shrunken block intact.
+            let large = Layout::from_size_align(1024 * 1024, 16).unwrap();
+            let r = Kjmalloc.alloc(large);
+            assert!(!r.is_null());
+            assert_eq!(r as usize % 16, 0);
+            assert!(
+                (base as usize..base as usize + big.size()).contains(&(r as usize))
+                    && r as usize + large.size() <= base as usize + big.size()
+            );
+            assert!(r as usize + large.size() <= q as usize || q as usize + 2048 <= r as usize);
+            r.write_bytes(0x44, large.size());
+            assert!((0..2048).all(|i| *q.add(i) == (i % 251) as u8));
+
+            // A second far shrink of the front block (2048 -> 256,
+            // remainder goes to the general list) also stays put.
+            let s = Kjmalloc.realloc(q, Layout::from_size_align(2048, 16).unwrap(), 256);
+            assert_eq!(s, base);
+            assert!((0..256).all(|i| *s.add(i) == (i % 251) as u8));
+
+            // Regrowing beyond the shrunken capacity must move (the
+            // remainder may be live) and copy the preserved bytes.
+            let t = Kjmalloc.realloc(s, Layout::from_size_align(256, 16).unwrap(), 4096);
+            assert!(!t.is_null());
+            assert_ne!(t, base);
+            assert!((0..256).all(|i| *t.add(i) == (i % 251) as u8));
         }
     }
 }
