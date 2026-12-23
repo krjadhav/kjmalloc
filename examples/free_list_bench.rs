@@ -47,8 +47,26 @@
 //!   assumption it would break) and leaks its blocks; `split_reuse`
 //!   is unaffected because its freed 16 MiB block goes to the head of
 //!   the general list and every split remainder stays at the head.
+//! - `contention`: 1/2/4/8 threads, released together from a barrier,
+//!   each churning a small ring of 64-byte blocks (allocate a
+//!   replacement, free the old block) for a fixed op count per thread.
+//!   64 bytes is an exact-capacity bin hit, so each alloc/free pair is
+//!   a bin-head pop/push under the arena's single spinlock — the
+//!   shortest critical section the allocator has, and therefore the
+//!   cleanest probe of the lock's contention ceiling. Reports aggregate
+//!   throughput (Mops/s, one op = one alloc+free pair), ns/op, and
+//!   scaling vs the 1-thread aggregate. Each thread stamps its blocks
+//!   with its own byte pattern and verifies the pattern of the block it
+//!   is about to free, so a block handed to two threads at once (or
+//!   corrupted by a neighbour) fails the run instead of timing well.
+//!   Interpretation caveat: on a machine with fewer usable cores than
+//!   threads (e.g. a ~1.5-CPU shared VM) the >=2-thread numbers measure
+//!   scheduler + spinlock behaviour under oversubscription, not a
+//!   many-core ceiling; treat them as a floor and rerun on real
+//!   hardware before sizing any per-thread-cache work.
 use kjmalloc::Kjmalloc;
 use std::alloc::{GlobalAlloc, Layout};
+use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
 fn layout(size: usize) -> Layout {
@@ -68,6 +86,84 @@ impl Rng {
     fn size(&mut self, lo: usize, hi: usize) -> usize {
         lo + (self.next() as usize % (hi - lo + 1))
     }
+}
+
+/// One contention run: `threads` workers released from a barrier, each
+/// churning a ring of 64-byte blocks for `ops_per_thread` alloc+free
+/// pairs. Returns (elapsed, checksum). Setup (ring allocation, warmup)
+/// happens before the barrier so it is not timed.
+fn contention(threads: usize, ops_per_thread: usize) -> (std::time::Duration, u64) {
+    const RING: usize = 16;
+    const SIZE: usize = 64;
+    // +1: the main thread also waits, so timing starts at release.
+    let barrier = Arc::new(Barrier::new(threads + 1));
+    let handles: Vec<_> = (0..threads)
+        .map(|tid| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let pattern = tid as u8 + 1;
+                let mut checksum: u64 = 0;
+                // SAFETY: every pointer below comes from Kjmalloc with
+                // layout(SIZE), is stamped/verified while exclusively
+                // owned by this thread, and is freed exactly once.
+                unsafe {
+                    let mut ring: Vec<*mut u8> = (0..RING)
+                        .map(|_| {
+                            let p = Kjmalloc.alloc(layout(SIZE));
+                            assert!(!p.is_null());
+                            *p = pattern;
+                            *p.add(SIZE - 1) = pattern;
+                            p
+                        })
+                        .collect();
+                    // Warmup: reach steady state (populated 64-byte bin,
+                    // warm caches) before the timed section.
+                    for i in 0..20_000usize {
+                        let slot = i % RING;
+                        let p = Kjmalloc.alloc(layout(SIZE));
+                        assert!(!p.is_null());
+                        *p = pattern;
+                        *p.add(SIZE - 1) = pattern;
+                        let old = ring[slot];
+                        assert_eq!(*old, pattern, "block pattern overwritten");
+                        assert_eq!(*old.add(SIZE - 1), pattern);
+                        Kjmalloc.dealloc(old, layout(SIZE));
+                        ring[slot] = p;
+                    }
+                    barrier.wait();
+                    for i in 0..ops_per_thread {
+                        let slot = i % RING;
+                        let p = Kjmalloc.alloc(layout(SIZE));
+                        assert!(!p.is_null());
+                        *p = pattern;
+                        *p.add(SIZE - 1) = pattern;
+                        checksum = checksum.wrapping_add(p as u64);
+                        let old = ring[slot];
+                        // The old block has been live in the ring for
+                        // RING iterations; if it was also handed to
+                        // another thread, its pattern will not match.
+                        assert_eq!(*old, pattern, "block handed out twice?");
+                        assert_eq!(*old.add(SIZE - 1), pattern);
+                        Kjmalloc.dealloc(old, layout(SIZE));
+                        ring[slot] = p;
+                    }
+                    for p in ring {
+                        assert_eq!(*p, pattern);
+                        assert_eq!(*p.add(SIZE - 1), pattern);
+                        Kjmalloc.dealloc(p, layout(SIZE));
+                    }
+                }
+                checksum
+            })
+        })
+        .collect();
+    let start = Instant::now();
+    barrier.wait();
+    let mut checksum: u64 = 0;
+    for h in handles {
+        checksum = checksum.wrapping_add(h.join().expect("contention worker panicked"));
+    }
+    (start.elapsed(), checksum)
 }
 
 fn main() {
@@ -310,6 +406,29 @@ fn main() {
         for p in smalls {
             Kjmalloc.dealloc(p, layout(2048));
         }
+    }
+    // --- lock contention ceiling ---
+    // Fixed work per thread, so aggregate throughput is directly
+    // comparable across thread counts. Runs last: it is the only
+    // multithreaded scenario and leaves the 64-byte bin full of blocks
+    // freed by other threads, which no later scenario should inherit.
+    let ops_per_thread = 1_000_000usize;
+    let mut base_mops = 0.0f64;
+    for threads in [1usize, 2, 4, 8] {
+        let (elapsed, sum) = contention(threads, ops_per_thread);
+        checksum = checksum.wrapping_add(sum);
+        let total_ops = (threads * ops_per_thread) as f64;
+        let mops = total_ops / elapsed.as_secs_f64() / 1e6;
+        if threads == 1 {
+            base_mops = mops;
+        }
+        println!(
+            "contention_{threads}t_mops_per_s={mops:.2} \
+             contention_{threads}t_ns_per_op={:.1} \
+             contention_{threads}t_scaling={:.2}",
+            elapsed.as_nanos() as f64 / total_ops,
+            mops / base_mops
+        );
     }
     println!("checksum={checksum:#x}");
 }
