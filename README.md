@@ -1,43 +1,36 @@
 # kjmalloc
 
-Say we allocate 24 bytes.
+[kjmalloc](src/lib.rs) is an attempt to break the `malloc` benchmarks and an exploration into optimizing it for mobile ARM architectures (specifically AArch64 and AArch32). You can [try it with a Rust or C program](#trying-it-out) or skip ahead to [the benchmarks](#benchmarks).
 
-```c
-void *p = malloc(24);
-free(p);
-```
-
-There's something a little odd about the second line. We had to tell `malloc` how much space we wanted, but we didn't have to tell `free` how much space we were giving back. How does it know?
-
-[kjmalloc](src/lib.rs) is my attempt at writing `malloc` and `free` in Rust. You can [try it with a Rust or C program](#trying-it-out) or skip ahead to [the benchmarks](#benchmarks).
+First, let's start with the basics.
 
 Malloc's function signature is `void *malloc(size_t size);`.
 
-It takes as input a number of bytes and returns a pointer to a block of memory of that size. There are a number of ways we can implement this. Suppose somebody's given us 2 MiB of memory to do whatever we like with. We can keep a pointer to the beginning of this region and, each time somebody asks us for some memory, return the pointer and increment our copy of it by the number of bytes they asked for. We'll call our copy `cursor`.
+It takes as input a number of bytes and returns a pointer to a block of memory of that size. There are a number of ways we can implement this.
 
-Where do we get the 2 MiB? On systems that support `sbrk`, we could call `sbrk(0)` to find out where the heap ends. In fact, if we call `sbrk` with the number of bytes we want and it succeeds, it'll extend the heap and return the old end of the heap for us.
+Say we are given 2 MiB of memory that we can freely use. We can maintain a pointer at the beginning, and each time an application requests memory, it returns the pointer and increments it by the amount of memory requested. We call this the copy cursor.
 
-`sbrk` is deprecated on my Mac, so I used [`mmap`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/mmap.2.html). We ask for a private, anonymous mapping that we can read from and write to. This way we don't have to open a file to map or figure out where to put it. If `mmap` returns `MAP_FAILED`, our `malloc` returns `NULL`.
+On an AArch64 Linux system that supports the `brk` syscall, we could call `brk(0)` to find out the heap end. If we call `brk(size)`, it moves the top up by "size" bytes and also returns the pointer to the previous top.
 
-Here's what the first call to `malloc(24)` actually does in a release build on my Mac.
+Unfortunately, `brk` is deprecated and barely works on my MacBook, so I used [`mmap`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/mmap.2.html) for now. This way, I can ask for a private anonymous mapping that I can read and write to, and I don't have to open a file to map or figure out where to put it. If `mmap` returns `MAP_FAILED`, `malloc` returns `NULL`.
+
+Here's what the first call to `malloc(24)` does in a release build on my Mac.
 
 ![A 2 MiB mapping enlarged to show the header, a 24-byte request, eight spare bytes and the next available address.](images/mapping.svg)
 
-We've used up 48 bytes already! Let's account for the first 16 by going back to `free`.
+Already, this has taken up 48 bytes! Now we can account for the first 16 by going back to `free`.
 
-Free's prototype is `void free(void *ptr);`.
+The prototype for free is `void free(void *ptr);`.
 
-When `free` is passed a pointer that was previously returned from `malloc`, it's supposed to free the space. But given a pointer to something allocated by our `malloc`, we have no idea what size block is associated with it. Where do we store that? If we had a working `malloc`, we could allocate some space and store it there, but we're going to run into trouble if we need to call `malloc` to reserve space each time we call `malloc` to reserve space.
+When a pointer returned from `malloc` is passed to `free`, it's supposed to free up the space. However, if a pointer is something allocated by `malloc`, there's no way to know the size of the block it's associated with. Where do we store this info? If we had a working `malloc`, then we could allocate some space to store this info, but we would run into issues if every time we called `malloc` to reserve space, we had to call it again to reserve space.
 
-A common trick to work around this is to store some information about a memory region in space that we squirrel away just below the pointer that we return. Say the cursor is currently at `0x1000` and we ask for `0x400` bytes. Our simple allocator would return a pointer to `0x1000`. If we instead save `0x10` bytes to store information about the block, we advance the cursor by `0x410` bytes and return a pointer to `0x1010`, hiding our 16-byte header from the code that's calling `malloc`.
+A workaround to this is to encode some meta-information about the memory in the header. E.g., a cursor is pointing at `0x1000` and an application asks for `0x400` bytes. Instead of requesting these bytes and returning a pointer to `0x1000`, it could instead save `0x10` bytes to store the information about the block, and `malloc` would request `0x410` bytes and return the pointer to `0x1010`, hiding the `0x10` bytes of meta-information.
 
-We can get at the header again with `p.cast::<Block>().sub(1)` in Rust. The cast is important here. Subtracting one from a pointer to a `Block` backs us up by the size of a whole `Block`. We'll see why that's handy when we [run this under a debugger](#debugging).
+In Rust, we could get the header and move backward by using `p.cast::<Block>().sub(1)`. After we free up a block, how do we then handle it? If all spaces are freed up in reverse order, then sure, this technique works, but what about freeing up spaces in between? If this space needs more space than what's available, then it can also overwrite what's in front of it.
 
-What do we do with the space once we've found it? If we only ever freed things in the reverse order in which we allocated them, we could just move `cursor` back. But say we allocate three blocks, A, B and C, and free B. If we move `cursor` back to B, a sufficiently large request will overwrite C.
+Instead, we can mark that the block has been freed without returning it to the OS, so that future calls to `malloc` can reuse the block. There are a lot of possible solutions to that. I picked a singly linked list for simplicity for now.
 
-Instead, we can mark that the block has been freed without returning it to the OS, so that future calls to `malloc` can reuse the block. There are a lot of possible solutions to that. I picked a singly linked list for simplicity.
-
-The nice thing about having set aside some space for the size is that we can squirrel away a pointer there too. Here's the release build's header from [arena.rs](src/arena.rs).
+Here's the release build's header from [arena.rs](src/arena.rs).
 
 ```rust
 #[repr(C, align(16))]
@@ -47,15 +40,17 @@ struct Block {
 }
 ```
 
-`capacity` tells us how many bytes we can give the caller. We only have a use for `next` when the block is free. On my Mac each field takes up eight bytes.
+`capacity` tells us how many bytes we can give the caller. `next` is only used when the block is free. On my Mac, each of these fields takes up 8 bytes, so every header takes up 16 bytes.
 
-That leaves us with eight bytes to account for in the picture. Suppose we put the next header immediately after our 24 bytes. It'd start 40 bytes into the mapping, which is a bit of a problem given that we just told Rust we'd put it on a 16-byte boundary. So we round 24 up to 32 and store 32 in `capacity`. Our next header can go at offset 48.
+Now suppose we want the next header after a 25-byte allocation. This would put the next header at offset 40. This offset becomes a problem since we told Rust we'd put it on a 16-byte boundary, and 40 is not a multiple of 16. So we round up the 24-byte data to 32 bytes so the offset is aligned at 48. However, this rounding up leads to internal memory fragmentation.
 
 ## Reusing a block
 
-For our `malloc`, we want to reuse free space if possible, allocating space when we can't reuse existing space. Given that we have this linked list structure, checking if we have a free block and returning it is fairly straightforward.
+We want to reuse the free space whenever possible and re-allocate it when we can't use it. Given the linked list, checking this is straightforward.
 
-Let's give A, B and C sizes of 24, 64 and 16 bytes respectively. Here's how [the version with a single free list](https://github.com/krjadhav/kjmalloc/blob/80a85ed/src/arena.rs) handled the following calls.
+For our `malloc`, we want to reuse free space if possible, allocating space when we can't reuse existing space. Given that we have this linked list structure, checking if we have a free block and returning it is fairly straightforward. When we need to free up some space, we can iterate through our linked list to see if there's a free block that's large enough.
+
+Here's how [the version with a single free list](https://github.com/krjadhav/kjmalloc/blob/80a85ed/src/arena.rs) handled the following calls.
 
 ```c
 free(b);
@@ -114,6 +109,8 @@ Our C wrapper treats `malloc(0)` as `malloc(1)` and frees a non-null `p` passed 
 `calloc` takes the number of elements and the size of each element. We multiply the two, checking for overflow so we don't accidentally allocate a tiny buffer for a very large array.
 
 Do we have to write zeroes to the whole thing? If we got B back, we certainly do. Whoever had it last could've written anything there. But the memory we get from an anonymous mapping is already zeroed and `cursor` only moves forwards. So [`alloc_inner`](src/arena.rs#L103) returns one extra bit of information along with the pointer. If the bytes came straight from `cursor`, we're done.
+
+_______STOP- DELETE THIS________
 
 ## Trying it out
 
