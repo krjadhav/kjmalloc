@@ -1,16 +1,26 @@
-//! An experimental heap allocator.
+//! Use [violet] for fixed memory regions in VioletOS services.
+//! On hosted targets, Kjmalloc obtains anonymous mappings from the OS.
 //! ```
 //! #[global_allocator]
 //! static HEAP: kjmalloc::Kjmalloc = kjmalloc::Kjmalloc;
 //! assert_eq!(vec![3u8; 16].len(), 16);
 //! ```
+#![cfg_attr(target_os = "none", no_std)]
+pub mod violet;
+
+#[cfg(not(target_os = "none"))]
 mod arena;
+#[cfg(not(target_os = "none"))]
 mod cffi;
+#[cfg(not(target_os = "none"))]
 use std::alloc::{GlobalAlloc, Layout};
+#[cfg(not(target_os = "none"))]
 use std::ptr;
 
+#[cfg(not(target_os = "none"))]
 pub struct Kjmalloc;
 
+#[cfg(not(target_os = "none"))]
 unsafe impl GlobalAlloc for Kjmalloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         arena::alloc(layout)

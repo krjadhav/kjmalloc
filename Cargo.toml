@@ -1,6 +1,6 @@
 [package]
 name = "kjmalloc"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -10,5 +10,5 @@ crate-type = ["rlib", "cdylib"]
 [features]
 preload = []
 
-[dependencies]
+[target.'cfg(not(target_os = "none"))'.dependencies]
 libc = "0.2"
