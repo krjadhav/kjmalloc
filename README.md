@@ -1,77 +1,97 @@
 # kjmalloc
 
-Let's write a simple `malloc` and see if we can get it to beat the system allocator on a benchmark.
+Say we allocate 24 bytes.
 
-I got a different answer depending on which benchmark I ran. On my M3 Max, `malloc-large` took 0.29 seconds with kjmalloc and 1.65 seconds with the system allocator. Then I tried allocating 64 bytes on one thread and freeing them on another. The system allocator managed about 33 times as many frees per second. How could the same few lines of code do so well in one case and so badly in the other?
+```c
+void *p = malloc(24);
+free(p);
+```
 
-[kjmalloc](src/lib.rs) is my attempt at writing a heap allocator in Rust. As of v0.2.3, I can use it for a Rust program or load it into an existing C program. It has one arena, one list of free blocks and one lock. It keeps everything it maps until the process exits. I'm still learning what that costs. [The measurements and profiles are below](#benchmarks).
+There's something a little odd about the second line. We had to tell `malloc` how much space we wanted, but we didn't have to tell `free` how much space we were giving back. How does it know?
+
+[kjmalloc](src/lib.rs) is my attempt at writing `malloc` and `free` in Rust. You can [try it with a Rust or C program](#trying-it-out) or skip ahead to [the benchmarks](#benchmarks).
 
 Malloc's function signature is `void *malloc(size_t size);`.
 
-It takes as input a number of bytes and returns a pointer to a block of memory of that size. There are a number of ways we can implement this. The simplest one I could think of was to keep a pointer to the first unused byte. When a program asks for some space, save the pointer, advance it by the number of bytes the program asked for and return the saved pointer.
+It takes as input a number of bytes and returns a pointer to a block of memory of that size. There are a number of ways we can implement this. Suppose somebody's given us 2 MiB of memory to do whatever we like with. We can keep a pointer to the beginning of this region and, each time somebody asks us for some memory, return the pointer and increment our copy of it by the number of bytes they asked for. We'll call our copy `cursor`.
 
-Where do we get that first pointer?
+Where do we get the 2 MiB? On systems that support `sbrk`, we could call `sbrk(0)` to find out where the heap ends. In fact, if we call `sbrk` with the number of bytes we want and it succeeds, it'll extend the heap and return the old end of the heap for us.
 
-One way of doing this on a system with `sbrk` is to ask for the current top of the heap with `sbrk(0)`. A successful `sbrk(size)` moves the top up by `size` bytes and returns a pointer to the previous top. What I liked about this was that the return value was just the pointer I wanted to give the caller.
+`sbrk` is deprecated on my Mac, so I used [`mmap`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/mmap.2.html). We ask for a private, anonymous mapping that we can read from and write to. This way we don't have to open a file to map or figure out where to put it. If `mmap` returns `MAP_FAILED`, our `malloc` returns `NULL`.
 
-The SDK on my Mac marks `sbrk` as deprecated. In kjmalloc, [the arena](src/arena.rs) asks for a private, anonymous mapping with [`mmap`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/mmap.2.html). "Anonymous" means I don't have to supply a file to back the mapping. I ask for read and write access and let the OS pick the address. If the call fails, `mmap` returns `MAP_FAILED`, which kjmalloc translates into a null pointer.
-
-Now I can do the same little trick with a pointer of my own. I call it `cursor` and keep a count of the bytes `remaining`. The first ordinary request gets a 2 MiB mapping. On this Mac, `sysctl -n hw.pagesize` returned 16,384, so that's 128 pages. I can make quite a few small allocations before I have to ask the OS for anything again.
+Here's what the first call to `malloc(24)` actually does in a release build on my Mac.
 
 ![A 2 MiB mapping enlarged to show the header, a 24-byte request, eight spare bytes and the next available address.](images/mapping.svg)
 
-There are two things in that picture that the simple version doesn't explain. Why did we skip the first 16 bytes? And why did we advance the cursor by 48 bytes when we only asked for 24?
+We've used up 48 bytes already! Let's account for the first 16 by going back to `free`.
 
-To answer the first question I had to figure out how `free` works. Free's prototype is `void free(void *ptr);`.
+Free's prototype is `void free(void *ptr);`.
 
 When `free` is passed a pointer that was previously returned from `malloc`, it's supposed to free the space. But given a pointer to something allocated by our `malloc`, we have no idea what size block is associated with it. Where do we store that? If we had a working `malloc`, we could allocate some space and store it there, but we're going to run into trouble if we need to call `malloc` to reserve space each time we call `malloc` to reserve space.
 
 A common trick to work around this is to store some information about a memory region in space that we squirrel away just below the pointer that we return. Say the cursor is currently at `0x1000` and we ask for `0x400` bytes. Our simple allocator would return a pointer to `0x1000`. If we instead save `0x10` bytes to store information about the block, we advance the cursor by `0x410` bytes and return a pointer to `0x1010`, hiding our 16-byte header from the code that's calling `malloc`.
 
-That lets us find a block, but then what? Say we allocate three blocks and free the one in the middle. Even if we were willing to copy everything above the newly freed region down to fill the hole, there's no way to notify all of the code with pointers into those blocks that those pointers need to be adjusted. And the middle block might share a page with both of its neighbours.
+We can get at the header again with `p.cast::<Block>().sub(1)` in Rust. The cast is important here. Subtracting one from a pointer to a `Block` backs us up by the size of a whole `Block`. We'll see why that's handy when we [run this under a debugger](#debugging).
+
+What do we do with the space once we've found it? If we only ever freed things in the reverse order in which we allocated them, we could just move `cursor` back. But say we allocate three blocks, A, B and C, and free B. If we move `cursor` back to B, a sufficiently large request will overwrite C.
 
 Instead, we can mark that the block has been freed without returning it to the OS, so that future calls to `malloc` can reuse the block. There are a lot of possible solutions to that. I picked a singly linked list for simplicity.
 
-For each block, I ended up needing just two things in a release build.
+The nice thing about having set aside some space for the size is that we can squirrel away a pointer there too. Here's the release build's header from [arena.rs](src/arena.rs).
 
-| Field | What I keep there |
-| --- | --- |
-| `capacity` | How many bytes the block can hold, excluding the header |
-| `next` | A pointer to the next block while this one is on the free list |
+```rust
+#[repr(C, align(16))]
+struct Block {
+    capacity: usize,
+    next: *mut Block,
+}
+```
 
-Each of these takes up eight bytes on my Mac. There's a magic number here for debugging purposes too, which I'll come back to. I thought I'd also need a flag to tell me whether a block was free. Then I realised I was only ever going to walk the list looking for free blocks. Why put the others on it?
+`capacity` tells us how many bytes we can give the caller. We only have a use for `next` when the block is free. On my Mac each field takes up eight bytes.
 
-The head of the list is `arena.free`. Initially it's null. For our `malloc`, we want to reuse free space if possible, allocating space when we can't reuse existing space. Given that we have this linked list structure, checking if we have a free block and returning it is fairly straightforward.
+That leaves us with eight bytes to account for in the picture. Suppose we put the next header immediately after our 24 bytes. It'd start 40 bytes into the mapping, which is a bit of a problem given that we just told Rust we'd put it on a 16-byte boundary. So we round 24 up to 32 and store 32 in `capacity`. Our next header can go at offset 48.
 
-I tried the following sequence against a fresh release build of the arena. I asked for 24, 64 and 16 bytes, in that order. I'll call the blocks A, B and C. The pointers I got back were 16, 64 and 144 bytes from the start of the mapping.
+## Reusing a block
+
+For our `malloc`, we want to reuse free space if possible, allocating space when we can't reuse existing space. Given that we have this linked list structure, checking if we have a free block and returning it is fairly straightforward.
+
+Let's give A, B and C sizes of 24, 64 and 16 bytes respectively. Here's how [the version with a single free list](https://github.com/krjadhav/kjmalloc/blob/80a85ed/src/arena.rs) handled the following calls.
+
+```c
+free(b);
+free(c);
+void *d = malloc(24);
+```
 
 ![A, B and C in address order. Freeing B and then C puts C first. A 24-byte request skips C and takes B off the list.](images/first-fit.svg)
 
-I freed B and then C. Each call to `free` puts a block at the head of the list, so the first block we'll look at is C. Now let's ask for another 24 bytes.
+Each time we free a block we stick it at the beginning of the list. So we look at C first. It's too small. B will do, though, so we unlink B by setting C's `next` to B's `next` and return a pointer to B's data. This is called first fit.
 
-* C has room for 16 bytes. Keep going.
-* B has room for 64 bytes. Its data pointer also has the alignment we need. Change C's `next` to point to whatever followed B, in this case nothing.
-* Return B's old data pointer. When I asked for eight bytes next, I got C back.
+Now swap the two calls to `free` and ask for eight bytes. We'll happily give the caller all of B, even though C would've done just fine. And if we ask for 64 bytes immediately afterwards, we'll have to go looking for more space.
 
-That's first fit. If I'd freed C and then B, even an eight-byte request would have taken B. I was surprised at how much the order of two calls to `free` could matter. The block I got for my 24 bytes still had a capacity of 64. The other 40 bytes were unavailable to anyone else until I freed it again.
+What if we kept a separate list for each size? Since we're rounding everything up to a multiple of 16 anyway, we only need 64 lists to cover requests up to 1,024 bytes. That's what the `bins` in [the current arena](src/arena.rs) are for. An eight-byte request starts with the 16-byte bin, so we'll get C whichever way we freed the two blocks.
 
-If we don't find a free block, we go back to the cursor. Here's where the other eight bytes in the first picture come from. The arena rounds the requested size up to a multiple of 16 and aligns the data pointer to at least 16 bytes. So a 24-byte request takes 32 bytes of space plus the 16-byte header.
+We check the first block in each bin, starting with the smallest size that'll do. If we don't find a suitably aligned block, we try the original linked list, which now holds blocks larger than 1,024 bytes.
 
-Rust's [`Layout`](https://doc.rust-lang.org/std/alloc/struct.Layout.html) tells me both how much space the caller wants and how the address has to be aligned. Those turned out to be two quite different questions. I tried asking for 31 bytes with an alignment of 1,024 just after the sequence above. The cursor was at offset 160. The next suitable data address was at offset 1,024. The header went at 1,008, leaving 848 bytes between the cursor and the header. The new cursor was at 1,056.
+Say the first block we find there has 8,192 bytes and we only want 2,048. We can put another header just past our 2,048 bytes and put the remaining 6,128 bytes back on the list. We do this when a block on the general list is at least four times the rounded request and there's room left for a header and at least 16 bytes of data. We don't yet have a way of joining the pieces back together.
 
-I originally found the extra `align - 1` in the space calculation puzzling. In the worst case, the address just after the header is one byte past a suitable boundary. We'd have to skip 1,023 bytes to get to the next one. So kjmalloc checks that there's room for the rounded size, the header and that worst-case padding. It only advances the cursor by what it actually used.
+## What if the address matters?
 
-If that check fails for lack of room, the arena maps the larger of 2 MiB and the space it calculated. It checks the additions for overflow first. The tail of the previous mapping is now out of reach of the cursor. Blocks we already handed out from that mapping can still come back through the free list.
+Rust's [`Layout`](https://doc.rust-lang.org/std/alloc/struct.Layout.html) lets us do things like ask for 31 bytes starting at an address divisible by 1,024. B has plenty of room, but its data starts just 64 bytes into our page-aligned mapping. We can't use it.
 
-For anyone who isn't familiar with pointer arithmetic, the reason we can return `block.add(1)` is that `block` is a pointer to a `Block`. Adding one advances the address by the size of one whole `Block`. I found the reverse operation much easier to remember once I'd seen the two addresses in a debugger.
+If we haven't allocated anything past C, `cursor` is at offset 160. We can put the data at 1,024 and the header at 1,008. That's 848 bytes we skip to allocate 31 bytes! We round the 31 up to 32 as usual and leave `cursor` at 1,056.
 
-If we just wanted a `malloc` without a `free`, we could have used our original, much simpler allocator. So let's write `free`!
+This is where the `align - 1` in [the calculation](src/arena.rs#L152-L159) comes from. If the first address we could give the caller happened to be one byte past a suitable boundary, we'd have to skip another 1,023 bytes. We check that we have enough space for that much padding, even though we'll generally use less.
 
-The [C entry point](src/cffi.rs) checks for a null pointer first. It's valid to call `free(NULL)`. Otherwise, the arena casts the data pointer back to a pointer to a `Block` and backs up by one block. It sets the block's `next` to the old head of the list and makes the block the new head. That's all it takes. There's no search on the way in.
+If the arithmetic overflows we return a null pointer. If we just run out of room, we ask `mmap` for another 2 MiB or as much as we need, whichever is larger. We lose track of the unused tail of the previous mapping. We can still reuse any blocks we free from it. kjmalloc keeps all its mappings until the process exits.
 
-There's a catch. What happens if two threads both read the old head before either has written the new one? Whichever writes last can lose the other thread's block. And if two threads both take the same block off the list, things get considerably worse.
+## Two threads calling free
 
-For now, every trip through the list and every change to the cursor takes the same spinlock. One thread changes an atomic flag from false to true. The others keep checking it until they can take the lock. Dropping the guard clears the flag. Even a thread that just wants to put a block back can end up waiting for another thread to walk the entire list.
+Suppose two threads are freeing 64-byte blocks. Both read the head of the same bin, store it in their respective `next` fields and make their own block the head. We've just lost whichever block went in first.
+
+For simplicity I put a single spinlock around the whole arena. That also means that while one thread is looking through a long list of large blocks, another thread can be sitting in `free` waiting to put a 16-byte block back in an entirely different list.
+
+## realloc and calloc
 
 Now that we've got `malloc` and `free`, we can write programs using our custom memory allocator! But before we can drop our allocator into existing code, we'll need to implement a couple more common functions, `realloc` and `calloc`. Calloc clears the memory before returning it, so let's look at `realloc` first.
 
@@ -81,31 +101,49 @@ If we pass `realloc` a null pointer, it's supposed to act just like `malloc`. If
 
 ![Rust realloc copies the first 24 bytes into a new 48-byte allocation. The old block has eight spare bytes that aren't part of the old layout.](images/realloc.svg)
 
-I thought I'd have to work out whether the next block was free before I could make this work. It turns out I can just allocate a new block, copy the data and free the old one. The order matters. If I can't get the new block, I return a null pointer and the caller still has the original allocation.
+Suppose we change our minds about the 24 bytes and decide we want 32. We've already got 32! We can just return the pointer we were passed.
 
-The [Rust implementation](src/lib.rs) knows the old layout. When growing 24 bytes to 48, it copies 24 bytes. Going the other way, it also copies 24 bytes. The C version only knows the old capacity, so for a fresh 24-byte request rounded to 32, it can copy 32 bytes when growing to 48. Only the original 24 bytes have contents the caller can count on. Both paths currently move the allocation even when it would fit where it is.
+If we want 48, as in the picture, we can `malloc` 48 bytes, copy the contents over and `free` the old block. If `malloc` fails we have to leave the old block alone. Otherwise the caller would lose the very data they were trying to keep.
 
-Zero took a little more care. kjmalloc's C wrapper treats `malloc(0)` as a request for at least one byte. For a non-null pointer, its `realloc(p, 0)` frees the block and returns null. I learnt that [C23 makes that call undefined](https://www.man7.org/linux/man-pages/man3/malloc.3.html#HISTORY), so I use `free(p)` when that's what I mean. Rust's [`GlobalAlloc` contract](https://doc.rust-lang.org/std/alloc/trait.GlobalAlloc.html) requires a nonzero size for `alloc` and a nonzero new size for `realloc`.
+There's a slight difference between the [Rust](src/lib.rs) and [C](src/cffi.rs) versions here. Rust passes us the old layout, so we know to copy 24 bytes. All we've saved in the header is the capacity, so the C version copies 32 in this example. The caller can only count on the first 24. In either case we stop at the new size if it's smaller.
 
-And now for `calloc`, which takes a count and the size of each element. What happens if the multiplication overflows? If the product won't fit in a `usize`, wrapping around could give me a very small allocation for a very large array. `kj_calloc` checks the product, allocates the result and clears that many bytes if the allocation succeeded. Reusing B from the example above helped me see why I couldn't rely on getting zeroes from a fresh mapping every time.
+What about going from 8,192 bytes down to 2,048? We keep the whole block in case we need to grow it again. Ask for 2,032 instead and we'll split off the rest, leaving the pointer alone. For `realloc` we split when the capacity is *more than* four times the rounded new size.
+
+Our C wrapper treats `malloc(0)` as `malloc(1)` and frees a non-null `p` passed to `realloc(p, 0)`, returning `NULL`. Use `free(p)` directly in C code since [C23 leaves that call to realloc undefined](https://www.man7.org/linux/man-pages/man3/malloc.3.html#HISTORY). Rust's [`GlobalAlloc`](https://doc.rust-lang.org/std/alloc/trait.GlobalAlloc.html) requires nonzero sizes for allocation and reallocation.
+
+`calloc` takes the number of elements and the size of each element. We multiply the two, checking for overflow so we don't accidentally allocate a tiny buffer for a very large array.
+
+Do we have to write zeroes to the whole thing? If we got B back, we certainly do. Whoever had it last could've written anything there. But the memory we get from an anonymous mapping is already zeroed and `cursor` only moves forwards. So [`alloc_inner`](src/arena.rs#L103) returns one extra bit of information along with the pointer. If the bytes came straight from `cursor`, we're done.
+
+## Trying it out
 
 Now that we have something that kinda works, we can use it with an existing program. In the case of a dynamically linked C program, we might not even have to recompile it!
 
-First, I wanted a program small enough that I'd know what it was supposed to do. [The smoke example](examples/smoke.rs) allocates a 1 MiB vector, writes a repeating pattern of bytes and checks every byte. These are the two lines I used to tell Rust which allocator to use.
+For a Rust program we can tell the compiler which allocator to use by adding these two lines. You'll find them at the top of [examples/smoke.rs](examples/smoke.rs).
 
 ```rust
 #[global_allocator]
 static ALLOC: kjmalloc::Kjmalloc = kjmalloc::Kjmalloc;
 ```
 
-I ran it with `cargo run --example smoke`. It exits quietly if everything matches. To try the C interface, I built the shared library with `cargo build --release --features preload`. Cargo uses the `cdylib` setting in [Cargo.toml](Cargo.toml) to produce a library that a program written in another language can load.
+Run `cargo run --example smoke`. It allocates a 1 MiB vector, writes a repeating pattern to it and checks every byte. If everything works, the program won't print anything.
 
-On Linux, kjmalloc exports functions called `malloc`, `free` and so on. For a locally built test program called `probe`, the command is `LD_PRELOAD="$PWD/target/release/libkjmalloc.so" ./probe`.
-
-On my Mac, the functions have names like `kj_malloc`. There's a table in the library's `__DATA,__interpose` section that pairs each replacement with the function I want it to replace. I used this little program to see what happens when I pass a null pointer to `free`. I compiled it with `-fno-builtin` so Clang would leave the call in.
+For C we'll need a shared library. [Cargo.toml](Cargo.toml) already specifies `cdylib`, so all we have to do is enable the `preload` feature. Let's also compile a program that calls `free(NULL)`. The `-fno-builtin` is there to keep Clang from helpfully getting rid of our one and only call to `free`.
 
 ```sh
+cargo build --release --features preload
 printf '#include <stdlib.h>\nint main(void) { free(NULL); }\n' | clang -g -O0 -fno-builtin -x c - -o probe
+```
+
+On Linux the library exports `malloc`, `free` and friends under their usual names.
+
+```sh
+LD_PRELOAD="$PWD/target/release/libkjmalloc.so" ./probe
+```
+
+On my Mac they're called `kj_malloc`, `kj_free`, etc. There's a [table](src/cffi.rs) in the `__DATA,__interpose` section of the library that tells the dynamic linker which function goes with which.
+
+```sh
 DYLD_INSERT_LIBRARIES="$PWD/target/release/libkjmalloc.dylib" ./probe
 ```
 
@@ -113,9 +151,7 @@ It ran and printed nothing. So did the same program without kjmalloc. How could 
 
 ## Debugging
 
-Let's talk about debugging! I wanted to answer two questions. Did my program actually get to `kj_free`? And when I did have a block to free, could I get back to the header from just the pointer?
-
-First, I needed to figure out how to run the program under [LLDB](https://lldb.llvm.org/use/map.html) without also making LLDB use my allocator. I learnt that I could start the debugger normally and set the environment variable for the program it was about to run. I got the absolute path with `echo "$PWD/target/release/libkjmalloc.dylib"` and used it in place of the path below.
+We could set `DYLD_INSERT_LIBRARIES` and run [LLDB](https://lldb.llvm.org/use/map.html), but then we'd be trying to run the debugger with our allocator too. Instead we can ask LLDB to set it just for `probe`. Substitute the path printed by `echo "$PWD/target/release/libkjmalloc.dylib"` below.
 
 ```text
 $ lldb ./probe
@@ -130,15 +166,13 @@ $ lldb ./probe
 
 I stopped at `main` first because by then the library was loaded and I could skip any calls made while the program was starting up. The top two frames of the backtrace were `libkjmalloc.dylib`'s `kj_free` and my program's `main`. On this arm64 Mac the first pointer argument was in `x0`. LLDB printed `0x0000000000000000`.
 
-Now imagine what would happen if I just cast that to a pointer to a `Block` and backed up by one. There's no header there. That's why the null check lives right at the entrance to `kj_free`, before it calls the arena.
+Good thing [`kj_free`](src/cffi.rs) checks for `NULL` before we go looking for a header 16 bytes below address zero.
 
-Now that we've figured that out, let's try a slightly harder one. Say I forget exactly how much space I set aside for the header. I know there are two eight-byte fields, so surely I can just subtract 16 from the address of the data?
-
-I went back to the Rust example for this one. Cargo's default debug build let me see the local variables. I put the breakpoint on [the line that sets the block's next pointer](src/arena.rs#L130), just after we'd worked out where the header was.
+Let's try the same thing with a pointer we can actually follow. We're going to use the vector from `smoke`, so if we've found the right header we ought to see a capacity of 1,048,576. Set a breakpoint in [`arena::free`](src/arena.rs#L296) just after we've worked out the address of the header. If you stop in a different allocation, use `continue` to get to the next one.
 
 ```text
 $ lldb target/debug/examples/smoke
-(lldb) breakpoint set -f arena.rs -l 130
+(lldb) breakpoint set -f arena.rs -l 296
 (lldb) run
 (lldb) frame variable p block
 (lldb) frame variable *block
@@ -148,7 +182,7 @@ $ lldb target/debug/examples/smoke
 
 ![LLDB found capacity, next, magic and padding in the 32 bytes between 0x1001a82d0 and the vector at 0x1001a82f0.](images/header.svg)
 
-The pointer to the vector was `0x1001a82f0`. Subtracting 16 would have put me at `0x1001a82e0`. When I looked at the eight bytes there in hex I got `0x4b4a`. That's the magic number! If I'd treated it as the capacity I'd have concluded that my 1 MiB vector fit in 19,274 bytes.
+The pointer to the vector was `0x1001a82f0`. Subtracting 16 would have put me at `0x1001a82e0`. When I looked at the eight bytes there in hex I got `0x4b4a`. That's the magic number we put in the header in debug builds! If I'd treated it as the capacity I'd have concluded that my 1 MiB vector fit in 19,274 bytes.
 
 The actual block started at `0x1001a82d0`. LLDB showed a capacity of 1,048,576, a null `next` pointer and the magic number. The backtrace went through Rust's deallocator to the code that drops the vector. So I was looking at the right allocation after all.
 
@@ -162,22 +196,22 @@ The other surprise was a write to the arena that stopped with `SIGBUS`. I'd put 
 
 ## Exercises
 
-Personally, this sort of thing never sticks with me unless I work through some exercises. These are the ones I tried and the ones I'm still working on.
+A few things to try if you've got the code open. You can run the [unit tests](src/lib.rs) and [concurrency tests](tests/concurrent.rs) with `cargo test` and `cargo test --release`.
 
-1. **Alignment.** Does a block that has enough space always work? I tried the 31-byte allocation with 1,024-byte alignment in [the alignment test](src/lib.rs). I'd like to try freeing a block with plenty of room but the wrong alignment and checking that the next request skips it. I also found a loose end in `kj_valloc`. It hardcodes 4,096, which doesn't guarantee page alignment on this Mac.
-2. **Splitting a block.** How much of B could I give back to the free list? In the release build, 32 bytes of its 64 would go to the new allocation. A second header would cost another 16, leaving room for a 16-byte allocation. In the debug build the second header would eat up the whole remainder. I hadn't expected debugging to change the answer.
-3. **Merging blocks.** Suppose I free B and C and then ask for 96 bytes. Neither block can satisfy the request. Together they have 64 bytes, the 16 bytes currently occupied by C's header and another 16 bytes. How do I find those neighbours when I can free the blocks in any order? I'd also have to know that both came from the same mapping.
-4. **Finding bugs.** I ran `cargo test` and `cargo test --release`. Both passed two unit tests, two [integration tests](tests/concurrent.rs) and a doctest. One integration test runs 10,000 allocation cycles. The other starts eight threads and runs 200 rounds apiece. It calculates checksums but only checks that each thread came back with a nonempty result. I'd like to keep several buffers alive, write a different pattern to each and check every pattern again after the other threads have freed their buffers.
+1. Free two blocks of the same size, only one of which is aligned to 1,024 bytes. Ask for that alignment with Rust's `Layout`. In which order do you have to free the blocks to get the allocator to skip the aligned one?
+2. Free an 8,192-byte block and ask for 2,048 bytes. Now try shrinking a live 8,192-byte block to 2,048 with `realloc`. How much space is left for the next allocation in each case? Try both builds.
+3. Free B and C and ask for 96 bytes. In a release build we have 64 bytes in B, 16 in C's header and another 16 in C. How would you find out they're neighbours now that they're on different lists?
+4. On my Mac `sysctl -n hw.pagesize` printed 16,384. [`kj_valloc`](src/cffi.rs) asks for 4,096-byte alignment. Can you come up with a sequence of allocations that makes it return a pointer that isn't page aligned?
 
 ## Benchmarks
 
-So, did we manage to beat the system allocator on a benchmark?
+My first attempt at benchmarking kjmalloc against the system allocator was remarkably successful at measuring the system allocator twice.
 
-The first set of numbers looked remarkably similar. I thought that might mean the programs spent most of their time doing something other than allocating memory. Then I tried looking up the address of `malloc` with `dladdr` in a small C program.
+I'd set `DYLD_INSERT_LIBRARIES` before `/usr/bin/time`. When I used `dladdr` in a little C program to see where `malloc` lived, it said `libsystem_malloc.dylib`. Running `/usr/bin/time` first and using `env` to set the variable for the program being timed finally got me `kj_malloc` in `libkjmalloc.dylib`.
 
-With `DYLD_INSERT_LIBRARIES` set **before** `/usr/bin/time`, I got `malloc` in `libsystem_malloc.dylib`. When I ran `/usr/bin/time` first and used `env` to set the variable for the program being timed, I got `kj_malloc` in `libkjmalloc.dylib`. I'd been timing the system allocator under kjmalloc's name. That also explained why the old numbers were so close.
+### Results from 15 December 2026
 
-### Current results
+These runs used [the single-list allocator](https://github.com/krjadhav/kjmalloc/tree/80a85ed). The bins, block splitting and changes to `realloc` and `calloc` all came later.
 
 I ran the [mimalloc-bench workloads](https://github.com/daanx/mimalloc-bench/tree/79054440fe3de71e812dd53fbdae2d294cc96c67/bench) on 15 December 2026 on a MacBook Pro with an Apple M3 Max, 14 CPU cores and 36 GiB of memory. It was running macOS 15.8.2 (24H230) on arm64. I used Rust 1.94.1, a release build of kjmalloc v0.2.3 with `preload`, and Homebrew's mimalloc 3.7.2 and jemalloc 5.4.0.
 
@@ -196,11 +230,11 @@ Each number is the median of three runs. I ran the four allocators in the order 
 | `alloc-test` | 20.90 | 60.11 | 2.37 | 2.62 |
 | `cache-thrash` | 0.15 | 0.15 | 0.16 | 0.16 |
 
-The result I liked best at first was `malloc-large`. It picks one of 20 slots, replaces the buffer in it with a new one between 5 and 25 MiB and does that 2,000 times. With only a handful of buffers in use at once there's a good chance of finding a big enough block on the free list.
+`malloc-large` took 0.29 seconds with kjmalloc and 1.65 with the system allocator. It picks one of 20 slots, replaces the buffer in it with a new one between 5 and 25 MiB and does that 2,000 times. With only a handful of buffers in use at once there's a good chance of finding a big enough block on the free list.
 
 ![malloc-large took 0.29 seconds with kjmalloc and peaked at 1,480 MiB. System malloc took 1.65 seconds and peaked at 1,014 MiB.](images/large.svg)
 
-Then I looked at the other half of the picture. kjmalloc finished quickly, but its median peak resident set was about 466 MiB higher than the system allocator's. Even mimalloc, which finished in 0.20 seconds, used only about 595 MiB at its peak. That measurement includes the whole process. It doesn't tell me exactly how many bytes were sitting on my free list.
+The median peak resident set with kjmalloc was about 466 MiB higher than the system allocator's. Even mimalloc, which finished in 0.20 seconds, used only about 595 MiB at its peak. That measurement includes the whole process. It doesn't tell me exactly how many bytes were sitting on my free list.
 
 In `xmalloc-test` four threads allocate batches of 64-byte objects and four others free them. So even if every request finds a suitable block at the head of the list, eight threads are trying to change that same pointer. The three kjmalloc runs managed 3.896, 4.085 and 4.316 million frees per second. The difference between those runs is small compared to the gap I was trying to explain.
 
@@ -218,11 +252,11 @@ I almost read the first row as time spent looking for free blocks. Then I looked
 
 That made the long search a little more interesting. A thread doing the search holds the lock for the whole walk. A second thread can spend that time trying to give it exactly the block it's looking for. The counts above include waiting threads, so I can't use them to say what fraction of CPU time went into the search.
 
-I went back to the question I started with and sampled a separate run of `xmalloc-test` for two seconds. Of the 6,508 stack samples from the four threads doing the freeing, 4,952 showed them waiting on a condition variable for a batch of objects. That's about 76%. All that time I thought I was measuring how quickly those threads could free things, and for much of the sample they were waiting for something to free.
+The system allocator managed about 33 times as many frees per second as kjmalloc. To see what the threads were doing, I sampled a separate run of `xmalloc-test` for two seconds. Of the 6,508 stack samples from the four threads doing the freeing, 4,952 showed them waiting on a condition variable for a batch of objects. That's about 76%. All that time I thought I was measuring how quickly those threads could free things, and for much of the sample they were waiting for something to free.
 
 ### Running the benchmark
 
-I used the seven programs built from [mimalloc-bench](https://github.com/daanx/mimalloc-bench) in a sibling directory. [bench/setup.sh](bench/setup.sh) installs dependencies and builds the subset. On a Mac with Git, CMake, Rust and the comparison libraries already installed, these are the steps for a fresh checkout of the same revision.
+I used the seven programs built from [mimalloc-bench](https://github.com/daanx/mimalloc-bench) in a sibling directory. [bench/setup.sh](bench/setup.sh) installs dependencies and builds the subset. On a Mac with Git, CMake, Rust and the comparison libraries already installed, these are the steps for a fresh checkout of the same benchmark revision. The Cargo command builds whichever version of kjmalloc you have checked out.
 
 ```sh
 git clone https://github.com/daanx/mimalloc-bench ../mimalloc-bench
@@ -271,6 +305,14 @@ I started with [v0.1.0](https://github.com/krjadhav/kjmalloc/commit/5b5bcc4), wh
 
 In [v0.2.0](https://github.com/krjadhav/kjmalloc/commit/226a1f8) the arena took over. That's when I ran into the recursive allocation and the read-only static. [v0.2.1](https://github.com/krjadhav/kjmalloc/commit/88b5c9f) added the Mac interposers and the benchmark runner. [v0.2.2](https://github.com/krjadhav/kjmalloc/commit/cd704b4) and [v0.2.3](https://github.com/krjadhav/kjmalloc/commit/ae7c584) added the full Linux run and fixed problems setting it up under WSL.
 
-The next experiment I'd like to try is to give 64-byte blocks their own list. I'd keep the same lock and run `xmalloc-test` again. If every request is already finding a block right at the head, shortening the list might do very little. I could check that by counting how many blocks I visit on each request.
+Since then, 64-byte blocks have got their own list, but there's still just one lock. You can play around with [the smaller benchmarks](examples/free_list_bench.rs) without having to install any of the other allocators.
 
-Then I'd try giving each thread a small supply of blocks. Reading about [mimalloc's separate lists for local and concurrent frees](https://github.com/microsoft/mimalloc#readme) and [TCMalloc's per-CPU caches](https://google.github.io/tcmalloc/design.html) left me with a question I hadn't thought to ask when I started. If one thread does all the allocating and another does all the freeing, how do I get the blocks back to the thread that's going to need them?
+```sh
+cargo run --release --example free_list_bench
+```
+
+In `buried` we hide 2,048 free 512-byte blocks under 8,192 smaller ones and then ask for 512 bytes. With the bins we can skip all 8,192 in one go. In `contention` we keep the size fixed at 64 bytes and vary the number of threads from one to eight.
+
+What if we gave each thread its own free list? That sounds quite reasonable until we try `xmalloc-test` again. If one thread does all the allocating and another does all the freeing, how do we get the blocks back to the thread that's going to need them?
+
+Two approaches I've been reading about are [mimalloc's separate lists for local and concurrent frees](https://github.com/microsoft/mimalloc#readme) and [TCMalloc's per-CPU caches](https://google.github.io/tcmalloc/design.html).
