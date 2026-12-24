@@ -40,8 +40,29 @@ unsafe impl GlobalAlloc for Kjmalloc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Every test here drives the one process-global arena, and several
+    /// assert on *which* free block an allocation reuses (exact pointer,
+    /// split-remainder address range, capacity). Run in parallel, one
+    /// test's multi-MiB split remainder lands on the head of the shared
+    /// general free list and another test's first-fit allocation takes
+    /// it, failing those assertions ~1 run in 6 (measured 8/50 parallel
+    /// debug runs, 2026-12-24) even though the allocator behaved
+    /// correctly. So the unit tests take this lock and run one at a
+    /// time; concurrent allocation itself is covered by
+    /// `tests/concurrent.rs`, which makes no reuse-identity assertions.
+    /// Poison-tolerant: one test panicking must not fail the rest.
+    /// `Kjmalloc` is not the global allocator in these tests, so std's
+    /// `Mutex` cannot recurse into the arena (see `arena.rs`).
+    static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn alignment() {
+        let _serial = serial();
         unsafe {
             let l = Layout::from_size_align(31, 1024).unwrap();
             let p = Kjmalloc.alloc(l);
@@ -52,6 +73,7 @@ mod tests {
     }
     #[test]
     fn binned_reuse_keeps_live_blocks_intact() {
+        let _serial = serial();
         // Free small blocks of several sizes in scrambled order, then
         // reallocate while neighbours stay live: reuse must not hand out
         // a live block or one too small for the request.
@@ -100,6 +122,7 @@ mod tests {
     }
     #[test]
     fn realloc_within_capacity_stays_in_place() {
+        let _serial = serial();
         // Sizes above the binned range (and above every other test's
         // blocks) so the capacity is exactly the requested size, not a
         // larger reused block, regardless of test order.
@@ -152,6 +175,7 @@ mod tests {
     }
     #[test]
     fn zeros() {
+        let _serial = serial();
         unsafe {
             let l = Layout::new::<u64>();
             let p = Kjmalloc.alloc_zeroed(l);
@@ -161,6 +185,7 @@ mod tests {
     }
     #[test]
     fn alloc_zeroed_fresh_and_reused_dirty_blocks_are_zero() {
+        let _serial = serial();
         // Sizes far above every other test's blocks, so no freed block
         // from another test can satisfy them: the first allocation must
         // come from fresh cursor memory, and the dirty block freed here
@@ -189,12 +214,14 @@ mod tests {
     }
     #[test]
     fn oversized_free_block_is_split_on_reuse() {
+        let _serial = serial();
         // Far larger than every other test's blocks, so the freed block
         // is the only one that can satisfy the allocations below and
-        // they must be carved from it (a parallel test may split off a
-        // piece first, hence "inside the range", not exact addresses;
-        // the other tests' total large allocations are well under the
-        // 4 MiB, so the remainder cannot run out). Without splitting,
+        // they must be carved from it ("inside the range" rather than
+        // exact addresses, so the assertions do not encode first-fit
+        // order or header size; tests are serialised by `serial()`
+        // because a parallel test's split remainder on the shared
+        // free-list head would otherwise be taken here). Without splitting,
         // the first 2 KiB allocation would consume the whole block and
         // the rest would land outside the range.
         unsafe {
@@ -245,13 +272,15 @@ mod tests {
     }
     #[test]
     fn realloc_far_shrink_splits_in_place() {
+        let _serial = serial();
         // Far larger than every other test's blocks, so the capacity is
         // exactly the requested size and the split remainder is the
-        // only block that can serve the 1 MiB allocation below (a
-        // parallel test may split off a piece of the remainder first,
-        // hence "inside the range", not an exact address; the other
-        // tests' total large allocations are well under the 8 MiB, so
-        // the remainder cannot run out). Everything large is leaked:
+        // only block that can serve the 1 MiB allocation below
+        // ("inside the range" rather than an exact address, so the
+        // assertions do not encode first-fit order or header size;
+        // tests are serialised by `serial()` because a parallel test's
+        // split remainder on the shared free-list head would otherwise
+        // be taken here). Everything large is leaked:
         // freeing it would put a multi-MiB block on the general free
         // list where another test's allocation could take it and see
         // an unexpected capacity or address range.
