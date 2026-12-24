@@ -60,72 +60,70 @@ void *d = malloc(24);
 
 ![A, B and C in address order. Freeing B and then C puts C first. A 24-byte request skips C and takes B off the list.](images/first-fit.svg)
 
-Each time we free a block we stick it at the beginning of the list. So we look at C first. It's too small. B will do, though, so we unlink B by setting C's `next` to B's `next` and return a pointer to B's data. This is called first fit.
+Each time we free a block, we add it to the beginning of the list. So the first block we look at is C, which is too small. Next is B, which is large enough, so we set C's `next` to B's `next` to unlink B and return a pointer to B's data. This is called first fit.
 
-Now swap the two calls to `free` and ask for eight bytes. We'll happily give the caller all of B, even though C would've done just fine. And if we ask for 64 bytes immediately afterwards, we'll have to go looking for more space.
+Now say we swap the two calls to `free` and ask for 8 bytes. B is now at the beginning of the list, so we return all of B even though C would have been enough. If we then ask for 64 bytes, C is too small and we have to find more space.
 
-What if we kept a separate list for each size? Since we're rounding everything up to a multiple of 16 anyway, we only need 64 lists to cover requests up to 1,024 bytes. That's what the `bins` in [the current arena](src/arena.rs) are for. An eight-byte request starts with the 16-byte bin, so we'll get C whichever way we freed the two blocks.
+To avoid this, we can keep a separate list for each size. We already round everything up to a multiple of 16, so we only need 64 lists to cover requests up to 1,024 bytes. These are the `bins` in [the current arena](src/arena.rs). An 8-byte request starts at the 16-byte bin, so we get C no matter which block was freed first.
 
-We check the first block in each bin, starting with the smallest size that'll do. If we don't find a suitably aligned block, we try the original linked list, which now holds blocks larger than 1,024 bytes.
+For each request, we start at the smallest bin that fits and check the first block in each one. If none of them are suitably aligned, we go back to the original linked list, which now only holds blocks larger than 1,024 bytes.
 
-Say the first block we find there has 8,192 bytes and we only want 2,048. We can put another header just past our 2,048 bytes and put the remaining 6,128 bytes back on the list. We do this when a block on the general list is at least four times the rounded request and there's room left for a header and at least 16 bytes of data. We don't yet have a way of joining the pieces back together.
+Suppose the first block we find there has 8,192 bytes but we only need 2,048. We can write another header right after our 2,048 bytes and put the remaining 6,128 bytes back on the list. We only do this when a block on the general list is at least four times the rounded request and there is enough room left for a header and at least 16 bytes of data. For now, there is no way to join these pieces back together.
 
 ## What if the address matters?
 
-Rust's [`Layout`](https://doc.rust-lang.org/std/alloc/struct.Layout.html) lets us do things like ask for 31 bytes starting at an address divisible by 1,024. B has plenty of room, but its data starts just 64 bytes into our page-aligned mapping. We can't use it.
+With Rust's [`Layout`](https://doc.rust-lang.org/std/alloc/struct.Layout.html), we can ask for 31 bytes starting at an address that is divisible by 1,024. B has enough space for this, but its data starts only 64 bytes into our page-aligned mapping, so we can't use it.
 
-If we haven't allocated anything past C, `cursor` is at offset 160. We can put the data at 1,024 and the header at 1,008. That's 848 bytes we skip to allocate 31 bytes! We round the 31 up to 32 as usual and leave `cursor` at 1,056.
+If C is the last thing we allocated, then `cursor` is at offset 160. The next offset that works for the data is 1,024, which puts the header at 1,008. This means we skip 848 bytes to allocate just 31! As before, we round up the 31 bytes to 32, so `cursor` ends up at 1,056.
 
-This is where the `align - 1` in [the calculation](src/arena.rs#L152-L159) comes from. If the first address we could give the caller happened to be one byte past a suitable boundary, we'd have to skip another 1,023 bytes. We check that we have enough space for that much padding, even though we'll generally use less.
+This is why there is an `align - 1` in [the calculation](src/arena.rs#L152-L159). In the worst case, the first address we could return is one byte past a boundary and we would have to skip another 1,023 bytes to get to the next one. We usually need less padding than that, but we check that there is enough space for all of it.
 
-If the arithmetic overflows we return a null pointer. If we just run out of room, we ask `mmap` for another 2 MiB or as much as we need, whichever is larger. We lose track of the unused tail of the previous mapping. We can still reuse any blocks we free from it. kjmalloc keeps all its mappings until the process exits.
+If the arithmetic overflows, we return a null pointer. If we run out of space, we ask `mmap` for another 2 MiB or the amount we need, whichever is larger. When this happens, we lose track of the unused space at the end of the previous mapping, but any blocks we free from that mapping can still be reused. kjmalloc keeps all of its mappings until the process exits.
 
 ## Two threads calling free
 
-Suppose two threads are freeing 64-byte blocks. Both read the head of the same bin, store it in their respective `next` fields and make their own block the head. We've just lost whichever block went in first.
+Say two threads are each freeing a 64-byte block. Both of them read the head of the same bin, save it in their block's `next` and then set the head to their own block. The second write replaces the first, so we lose the block that went in first.
 
-For simplicity I put a single spinlock around the whole arena. That also means that while one thread is looking through a long list of large blocks, another thread can be sitting in `free` waiting to put a 16-byte block back in an entirely different list.
+I put a single spinlock around the whole arena for simplicity. However, this also means that if one thread is searching a long list of large blocks, another thread has to wait in `free` just to return a 16-byte block to a completely different list.
 
 ## realloc and calloc
 
-Now that we've got `malloc` and `free`, we can write programs using our custom memory allocator! But before we can drop our allocator into existing code, we'll need to implement a couple more common functions, `realloc` and `calloc`. Calloc clears the memory before returning it, so let's look at `realloc` first.
+With `malloc` and `free` working, we can already write small programs that use kjmalloc. Existing programs also expect `realloc` and `calloc`, so we need both of these before we can use it with them. I'll start with `realloc`.
 
-Realloc's function prototype is `void *realloc(void *ptr, size_t size);`.
+The prototype for realloc is `void *realloc(void *ptr, size_t size);`.
 
-If we pass `realloc` a null pointer, it's supposed to act just like `malloc`. If we pass it a previously allocated pointer, we want to adjust the size of the block and keep as much of its contents as will fit.
+When `ptr` is null, `realloc` should do the same thing as `malloc`. When it's a pointer we returned earlier, we need to resize the block and keep as much of the existing data as fits.
 
 ![Rust realloc copies the first 24 bytes into a new 48-byte allocation. The old block has eight spare bytes that aren't part of the old layout.](images/realloc.svg)
 
-Suppose we change our minds about the 24 bytes and decide we want 32. We've already got 32! We can just return the pointer we were passed.
+Suppose we asked for 24 bytes earlier and now we want 32. We had already rounded that block up to 32 bytes, so we can return the same pointer.
 
-If we want 48, as in the picture, we can `malloc` 48 bytes, copy the contents over and `free` the old block. If `malloc` fails we have to leave the old block alone. Otherwise the caller would lose the very data they were trying to keep.
+If we want 48 bytes, as in the picture, we call `malloc` for a new block, copy the data over and then `free` the old one. If `malloc` fails, we have to leave the old block as it is, or the caller would lose the data they wanted to keep.
 
-There's a slight difference between the [Rust](src/lib.rs) and [C](src/cffi.rs) versions here. Rust passes us the old layout, so we know to copy 24 bytes. All we've saved in the header is the capacity, so the C version copies 32 in this example. The caller can only count on the first 24. In either case we stop at the new size if it's smaller.
+The [Rust](src/lib.rs) and [C](src/cffi.rs) versions are slightly different here. Rust gives us the old layout, so we know we only need to copy 24 bytes. In C, all we have is the capacity we saved in the header, so we copy 32 bytes, although the caller can only rely on the first 24. In both cases, if the new size is smaller, we only copy that much.
 
-What about going from 8,192 bytes down to 2,048? We keep the whole block in case we need to grow it again. Ask for 2,032 instead and we'll split off the rest, leaving the pointer alone. For `realloc` we split when the capacity is *more than* four times the rounded new size.
+What if we want to go from 8,192 bytes down to 2,048? Here we keep the whole block in case it needs to grow again. If we ask for 2,032 bytes instead, we split off the rest and return the same pointer. This is because `realloc` only splits when the capacity is *more than* four times the rounded new size.
 
-Our C wrapper treats `malloc(0)` as `malloc(1)` and frees a non-null `p` passed to `realloc(p, 0)`, returning `NULL`. Use `free(p)` directly in C code since [C23 leaves that call to realloc undefined](https://www.man7.org/linux/man-pages/man3/malloc.3.html#HISTORY). Rust's [`GlobalAlloc`](https://doc.rust-lang.org/std/alloc/trait.GlobalAlloc.html) requires nonzero sizes for allocation and reallocation.
+In our C wrapper, `malloc(0)` is treated as `malloc(1)`. If `p` is not null, `realloc(p, 0)` frees it and returns `NULL`. In your own C code you should call `free(p)` directly, since [C23 leaves that call to realloc undefined](https://www.man7.org/linux/man-pages/man3/malloc.3.html#HISTORY). Rust's [`GlobalAlloc`](https://doc.rust-lang.org/std/alloc/trait.GlobalAlloc.html) requires nonzero sizes for both allocation and reallocation.
 
-`calloc` takes the number of elements and the size of each element. We multiply the two, checking for overflow so we don't accidentally allocate a tiny buffer for a very large array.
+`calloc` takes the number of elements and the size of each element, and returns memory that is set to zero. We multiply the two numbers and check for overflow, otherwise we could end up returning a tiny buffer for a very large array.
 
-Do we have to write zeroes to the whole thing? If we got B back, we certainly do. Whoever had it last could've written anything there. But the memory we get from an anonymous mapping is already zeroed and `cursor` only moves forwards. So [`alloc_inner`](src/arena.rs#L103) returns one extra bit of information along with the pointer. If the bytes came straight from `cursor`, we're done.
-
-_______STOP- DELETE THIS________
+Do we always have to write the zeroes ourselves? If we are reusing B then yes, since the previous caller could have left anything in there. But an anonymous mapping is already zeroed when we get it, and `cursor` only moves forward. So [`alloc_inner`](src/arena.rs#L103) also tells us whether the bytes came straight from `cursor`, and if they did, we can skip this step.
 
 ## Trying it out
 
-Now that we have something that kinda works, we can use it with an existing program. In the case of a dynamically linked C program, we might not even have to recompile it!
+Now that we have something that kinda works, we can try it with an existing program. If it's a dynamically linked C program, we might not even need to recompile it!
 
-For a Rust program we can tell the compiler which allocator to use by adding these two lines. You'll find them at the top of [examples/smoke.rs](examples/smoke.rs).
+For a Rust program, we can add these two lines to tell the compiler which allocator to use. They are also at the top of [examples/smoke.rs](examples/smoke.rs).
 
 ```rust
 #[global_allocator]
 static ALLOC: kjmalloc::Kjmalloc = kjmalloc::Kjmalloc;
 ```
 
-Run `cargo run --example smoke`. It allocates a 1 MiB vector, writes a repeating pattern to it and checks every byte. If everything works, the program won't print anything.
+You can run it with `cargo run --example smoke`. It allocates a 1 MiB vector, writes a repeating pattern to it and checks every byte. If everything works, it won't print anything.
 
-For C we'll need a shared library. [Cargo.toml](Cargo.toml) already specifies `cdylib`, so all we have to do is enable the `preload` feature. Let's also compile a program that calls `free(NULL)`. The `-fno-builtin` is there to keep Clang from helpfully getting rid of our one and only call to `free`.
+For C, we need a shared library. [Cargo.toml](Cargo.toml) already specifies `cdylib`, so we only have to enable the `preload` feature. We'll also compile a program that calls `free(NULL)`. Since that is the only call to `free` in the program, Clang might remove it, so we pass `-fno-builtin` to stop that.
 
 ```sh
 cargo build --release --features preload
