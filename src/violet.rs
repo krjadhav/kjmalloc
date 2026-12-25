@@ -25,7 +25,14 @@ pub const LOW_BYTES: usize = 4 << 20;
 pub static HEAP: Heap = Heap::new();
 
 const ALIGN: usize = 8;
-const HEADER: usize = size_of::<Allocation>();
+// One word of header. The payload length comes from the Layout the
+// GlobalAlloc contract hands back on dealloc/realloc, so the header
+// only records how much absorbed fragment sits on each side of the
+// payload: a prefix or tail of at least MIN would have stayed a free
+// block instead, so both deltas are below MIN and pack into one word.
+// That halves the old two-word {start, end} header, which is the whole
+// overhead on the small objects a 1 MiB service heap mostly holds.
+const HEADER: usize = size_of::<usize>();
 const MIN: usize = HEADER + ALIGN;
 
 // Both records live in the region. Addresses are exposed by the caller
@@ -38,6 +45,34 @@ struct Free {
 struct Allocation {
     start: usize,
     end: usize,
+}
+
+// Payload bytes an extent reserves for a request: rounded up to ALIGN,
+// with a floor of ALIGN so even a zero-size request owns a full MIN
+// extent that can later hold a free-list node.
+fn payload(size: usize) -> usize {
+    size.next_multiple_of(ALIGN).max(ALIGN)
+}
+
+impl Allocation {
+    // Pack the absorbed prefix/tail lengths into the word before `user`.
+    // `size` is the request size the caller will hand back in its Layout.
+    unsafe fn encode(self, user: usize, size: usize) {
+        let prefix = user - HEADER - self.start;
+        let tail = self.end - (user + payload(size));
+        debug_assert!(prefix < MIN && tail < MIN);
+        ((user - HEADER) as *mut usize).write(prefix | tail << 8);
+    }
+
+    // Recover the extent from the packed word and the caller's Layout.
+    unsafe fn decode(p: *mut u8, layout: Layout) -> Self {
+        let user = p.addr();
+        let word = ((user - HEADER) as *const usize).read();
+        Self {
+            start: user - HEADER - (word & 0xff),
+            end: user + payload(layout.size()) + ((word >> 8) & 0xff),
+        }
+    }
 }
 
 struct State {
@@ -173,7 +208,7 @@ impl State {
     // Replace the first fitting node with its surviving pieces directly.
     // Tiny fragments stay in the allocation until deallocation.
     unsafe fn take(&mut self, layout: Layout) -> Option<*mut u8> {
-        let size = layout.size().next_multiple_of(ALIGN);
+        let size = payload(layout.size());
         let align = layout.align().max(ALIGN);
         let mut link = &raw mut self.head;
         while !(*link).is_null() {
@@ -208,7 +243,7 @@ impl State {
                 self.blocks -= 1;
             }
             self.free -= end - start;
-            ((user - HEADER) as *mut Allocation).write(Allocation { start, end });
+            Allocation { start, end }.encode(user, layout.size());
             return Some(user as *mut u8);
         }
         None
@@ -257,8 +292,8 @@ unsafe impl GlobalAlloc for Heap {
         self.locked(|s| s.take(layout)).unwrap_or(null_mut())
     }
 
-    unsafe fn dealloc(&self, p: *mut u8, _: Layout) {
-        let extent = p.cast::<Allocation>().sub(1).read();
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        let extent = Allocation::decode(p, layout);
         self.locked(|s| s.insert(extent.start, extent.end));
     }
 
@@ -266,9 +301,10 @@ unsafe impl GlobalAlloc for Heap {
         let Ok(layout) = Layout::from_size_align(size, old.align()) else {
             return null_mut();
         };
-        let header = &mut *p.cast::<Allocation>().sub(1);
-        if let Some(end) = p.addr().checked_add(size.next_multiple_of(ALIGN)) {
-            if self.locked(|s| s.resize(header, end)) {
+        let mut extent = Allocation::decode(p, old);
+        if let Some(end) = p.addr().checked_add(payload(size)) {
+            if self.locked(|s| s.resize(&mut extent, end)) {
+                extent.encode(p.addr(), size);
                 return p;
             }
         }

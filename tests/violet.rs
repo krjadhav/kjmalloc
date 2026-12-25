@@ -186,3 +186,90 @@ fn unaligned_region_keeps_both_guard_bytes() {
     }
     assert_eq!((pool[0], pool[1025]), (0xac, 0xac));
 }
+
+#[test]
+fn small_objects_pack_into_fixed_pool() {
+    // 24-byte records are the mapping-record size in violet_metrics.
+    // With an 8-byte header each extent is 32 bytes, so a 4 KiB pool
+    // holds exactly 128; the old 16-byte header held 102.
+    let mut pool = [0u64; 512];
+    let bytes = size_of_val(&pool);
+    let heap = Heap::new();
+    unsafe {
+        heap.add(pool.as_mut_ptr() as usize, bytes);
+        for (size, want) in [(24usize, 128usize), (8, 256)] {
+            let layout = Layout::from_size_align(size, 8).unwrap();
+            let mut live = Vec::new();
+            loop {
+                let p = heap.alloc(layout);
+                if p.is_null() {
+                    break;
+                }
+                p.write_bytes(0xa5, size);
+                live.push(p);
+            }
+            assert_eq!(live.len(), want, "size {size}");
+            assert_eq!(heap.stats(), (0, 0));
+            for p in live {
+                assert!(slice::from_raw_parts(p, size).iter().all(|&b| b == 0xa5));
+                heap.dealloc(p, layout);
+            }
+            assert_eq!(heap.stats(), (1, bytes));
+        }
+    }
+}
+
+#[test]
+fn packed_header_recovers_absorbed_fragments() {
+    let mut pool = [0u64; 128];
+    let bytes = size_of_val(&pool);
+    let heap = Heap::new();
+    unsafe {
+        heap.add(pool.as_mut_ptr() as usize, bytes);
+        // Absorbed prefix: an 8-byte filler leaves the next block where
+        // a 32-aligned request needs 8 bytes of padding, too small to
+        // stay a free block, so it folds into the extent.
+        // Position the free block at 16 mod 32 either way, so the
+        // 32-aligned request below always absorbs an 8-byte prefix.
+        let filler = Layout::from_size_align(8, 8).unwrap();
+        let a = if pool.as_ptr() as usize % 32 == 0 {
+            heap.alloc(filler)
+        } else {
+            std::ptr::null_mut()
+        };
+        let aligned = Layout::from_size_align(8, 32).unwrap();
+        let b = heap.alloc(aligned);
+        assert!(!b.is_null());
+        assert_eq!(b.addr() % 32, 0);
+        b.write_bytes(0x5a, 8);
+        heap.dealloc(b, aligned);
+        if !a.is_null() {
+            heap.dealloc(a, filler);
+        }
+        assert_eq!(heap.stats(), (1, bytes));
+
+        // Absorbed tail: leave 8 bytes after the payload, too small to
+        // split off. Then shrink to zero and free with a zero layout.
+        let big = Layout::from_size_align(bytes - 16, 8).unwrap();
+        let p = heap.alloc(big);
+        assert!(!p.is_null());
+        assert_eq!(heap.stats(), (0, 0));
+        let q = heap.realloc(p, big, 0);
+        assert_eq!(q, p);
+        heap.dealloc(q, Layout::from_size_align(0, 8).unwrap());
+        assert_eq!(heap.stats(), (1, bytes));
+
+        // Grow absorbing the tail of the neighbouring free block.
+        let half = Layout::from_size_align(512, 8).unwrap();
+        let p = heap.alloc(half);
+        let rest = Layout::from_size_align(bytes - 512 - 16, 8).unwrap();
+        let neighbour = heap.alloc(rest);
+        assert!(!p.is_null() && !neighbour.is_null());
+        heap.dealloc(neighbour, rest);
+        let grown = heap.realloc(p, half, bytes - 16);
+        assert_eq!(grown, p);
+        assert_eq!(heap.stats(), (0, 0));
+        heap.dealloc(grown, Layout::from_size_align(bytes - 16, 8).unwrap());
+        assert_eq!(heap.stats(), (1, bytes));
+    }
+}

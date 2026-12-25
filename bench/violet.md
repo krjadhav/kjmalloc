@@ -38,3 +38,23 @@ comparison. A live neighbor can still force a move.
 These synthetic results exclude the kernel and device. Before adopting
 the heap in a service, check actual low-memory decisions and restart
 behavior in the guest on both ARM targets.
+
+## Small-object capacity
+
+`cargo run --release --example violet_capacity` fills a 64 KiB pool
+with one size at a time until refusal. Counts are deterministic on a
+64-bit host (no timing), so they compare across machines. The header
+is one word: the payload length comes from the `Layout` handed back
+on dealloc/realloc, and the header packs the absorbed prefix/tail
+fragment lengths, each below the minimum block size by construction.
+
+| Request | Extent | Objects per 64 KiB | With 16-byte header |
+| ---: | ---: | ---: | ---: |
+| 8 B | 16 B | 4,096 | 2,730 |
+| 24 B | 32 B | 2,048 | 1,638 |
+| 64 B | 72 B | 910 | 819 |
+| 256 B | 264 B | 248 | 240 |
+
+Freeing every other object still leaves holes one extent wide, so a
+checkerboard of 24-byte records cannot serve a 64-byte request either
+way; the gain is capacity and pressure headroom, not coalescing.
