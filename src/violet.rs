@@ -27,6 +27,12 @@ pub static HEAP: Heap = Heap::new();
 const ALIGN: usize = 8;
 const HEADER: usize = size_of::<Allocation>();
 const MIN: usize = HEADER + ALIGN;
+// A free extent at least this large is remembered in State::big so a
+// large request need not scan past every small hole to reach it.
+const LARGE: usize = 128;
+// Requests at least this large may use the remembered block. Smaller
+// requests keep first-fit, which serves them from the first hole.
+const LARGE_REQUEST: usize = 64;
 
 // Both records live in the region. Addresses are exposed by the caller
 // of add. All extents are half-open and aligned to ALIGN.
@@ -42,9 +48,37 @@ struct Allocation {
 
 struct State {
     head: *mut Free,
+    // A remembered free node with extent >= LARGE, or null. It is only
+    // a hint: null does not prove no large block exists. big_prev is
+    // its predecessor (null at the head), or big itself when the
+    // predecessor is unknown and the fast path must not be used.
+    big: *mut Free,
+    big_prev: *mut Free,
+    // Predecessor of the last inserted extent, or null. Sorted insert
+    // and resize start here when it lies before the target, so freeing
+    // or resizing near recent activity does not rescan every hole.
+    // Both hints are cleared whenever their node leaves the free list;
+    // a node that merely shrinks or grows in place stays valid.
+    hint: *mut Free,
     total: usize,
     free: usize,
     blocks: usize,
+    #[cfg(feature = "scan-stats")]
+    scan: ScanStats,
+}
+
+/// Free-list nodes examined per operation kind, for worst-case latency
+/// measurement. Only present with the `scan-stats` feature; the heap
+/// itself pays nothing for it otherwise.
+#[cfg(feature = "scan-stats")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    pub alloc_scanned: usize,
+    pub alloc_max: usize,
+    pub insert_scanned: usize,
+    pub insert_max: usize,
+    pub resize_scanned: usize,
+    pub resize_max: usize,
 }
 
 /// A first-fit heap that coalesces adjacent free ranges.
@@ -131,26 +165,112 @@ impl Heap {
     pub fn stats(&self) -> (usize, usize) {
         self.locked(|s| (s.blocks, s.free))
     }
+
+    /// Nodes examined by alloc/insert/resize since reset or the last
+    /// `reset_scan_stats`. A large request served from the remembered
+    /// block counts as one node examined.
+    #[cfg(feature = "scan-stats")]
+    pub fn scan_stats(&self) -> ScanStats {
+        self.locked(|s| s.scan)
+    }
+
+    #[cfg(feature = "scan-stats")]
+    pub fn reset_scan_stats(&self) {
+        self.locked(|s| s.scan = ScanStats::default());
+    }
 }
 
 impl State {
     const EMPTY: Self = Self {
         head: null_mut(),
+        big: null_mut(),
+        big_prev: null_mut(),
+        hint: null_mut(),
         total: 0,
         free: 0,
         blocks: 0,
+        #[cfg(feature = "scan-stats")]
+        scan: ScanStats {
+            alloc_scanned: 0,
+            alloc_max: 0,
+            insert_scanned: 0,
+            insert_max: 0,
+            resize_scanned: 0,
+            resize_max: 0,
+        },
     };
+
+    // A node is leaving the free list; hints must not dangle into a
+    // live allocation.
+    fn forget(&mut self, node: *mut Free) {
+        if self.big == node || self.big_prev == node {
+            self.big = null_mut();
+            self.big_prev = null_mut();
+        }
+        if self.hint == node {
+            self.hint = null_mut();
+        }
+    }
+
+    // Remember a free node large enough to serve large requests.
+    // prev is its predecessor, or node itself when unknown.
+    unsafe fn note(&mut self, node: *mut Free, prev: *mut Free) {
+        if (*node).end - node as usize >= LARGE {
+            self.big = node;
+            self.big_prev = prev;
+        }
+    }
+
+    // The node before big changed; keep the fast path usable.
+    fn reparent(&mut self, next: *mut Free, prev: *mut Free) {
+        if !self.big.is_null() && next == self.big {
+            self.big_prev = prev;
+        }
+    }
+
+    #[cfg(feature = "scan-stats")]
+    fn counted(&mut self, kind: u8, scanned: usize) {
+        let scan = &mut self.scan;
+        let (total, max) = match kind {
+            0 => (&mut scan.alloc_scanned, &mut scan.alloc_max),
+            1 => (&mut scan.insert_scanned, &mut scan.insert_max),
+            _ => (&mut scan.resize_scanned, &mut scan.resize_max),
+        };
+        *total += scanned;
+        *max = (*max).max(scanned);
+    }
 
     // Caller holds the lock and returns a disjoint interval of at least MIN.
     unsafe fn insert(&mut self, start: usize, mut end: usize) {
         self.free += end - start;
         let mut prev: *mut Free = null_mut();
+        let mut before: *mut Free = null_mut();
+        let mut before_known = true;
         let mut next = self.head;
-        while !next.is_null() && (next as usize) < start {
+        if !self.hint.is_null() && (self.hint as usize) < start {
+            prev = self.hint;
+            before_known = false;
+            next = (*prev).next;
+        }
+        #[cfg(feature = "scan-stats")]
+        let mut scanned = 0usize;
+        while !next.is_null() {
+            #[cfg(feature = "scan-stats")]
+            {
+                scanned += 1;
+            }
+            if (next as usize) >= start {
+                break;
+            }
+            before = prev;
+            before_known = true;
             prev = next;
             next = (*next).next;
         }
+        #[cfg(feature = "scan-stats")]
+        self.counted(1, scanned);
         if end == next as usize {
+            self.forget(next);
             end = (*next).end;
             next = (*next).next;
             self.blocks -= 1;
@@ -158,6 +278,8 @@ impl State {
         if !prev.is_null() && (*prev).end == start {
             (*prev).end = end;
             (*prev).next = next;
+            self.reparent(next, prev);
+            self.note(prev, if before_known { before } else { prev });
         } else {
             let node = start as *mut Free;
             node.write(Free { end, next });
@@ -167,6 +289,13 @@ impl State {
                 (*prev).next = node;
             }
             self.blocks += 1;
+            self.reparent(next, node);
+            self.note(node, prev);
+        }
+        // Keep an older locality hint rather than clearing it when
+        // this insert landed at the head.
+        if !prev.is_null() {
+            self.hint = prev;
         }
     }
 
@@ -175,16 +304,77 @@ impl State {
     unsafe fn take(&mut self, layout: Layout) -> Option<*mut u8> {
         let size = layout.size().next_multiple_of(ALIGN);
         let align = layout.align().max(ALIGN);
+        // Large requests go straight to the remembered large block
+        // instead of scanning past small holes that cannot fit them.
+        // The allocation is carved from the block's start, exactly as
+        // first-fit would carve it, so in-place growth into the
+        // surviving tail still works and no prefix splinter remains.
+        if size >= LARGE_REQUEST && !self.big.is_null() && self.big_prev != self.big {
+            let node = self.big;
+            let base = node as usize;
+            let limit = (*node).end;
+            let first = base + HEADER;
+            let padding = first.wrapping_neg() & (align - 1);
+            if limit - first >= size + padding {
+                let user = first + padding;
+                let mut end = user + size;
+                let mut start = user - HEADER;
+                let mut next = (*node).next;
+                let prev = self.big_prev;
+                self.forget(node);
+                if limit - end >= MIN {
+                    let tail = end as *mut Free;
+                    tail.write(Free { end: limit, next });
+                    next = tail;
+                    self.blocks += 1;
+                } else {
+                    end = limit;
+                }
+                if start - base >= MIN {
+                    node.write(Free { end: start, next });
+                    self.reparent(next, node);
+                    self.note(node, prev);
+                } else {
+                    start = base;
+                    if prev.is_null() {
+                        self.head = next;
+                    } else {
+                        (*prev).next = next;
+                    }
+                    self.blocks -= 1;
+                    self.reparent(next, prev);
+                }
+                if !next.is_null() && next != node {
+                    self.note(next, if start == base { prev } else { node });
+                }
+                self.free -= end - start;
+                ((user - HEADER) as *mut Allocation).write(Allocation { start, end });
+                #[cfg(feature = "scan-stats")]
+                self.counted(0, 1);
+                return Some(user as *mut u8);
+            }
+        }
         let mut link = &raw mut self.head;
+        let mut prev: *mut Free = null_mut();
+        #[cfg(feature = "scan-stats")]
+        let mut scanned = 0usize;
         while !(*link).is_null() {
+            #[cfg(feature = "scan-stats")]
+            {
+                scanned += 1;
+            }
             let node = *link;
             let base = node as usize;
             let limit = (*node).end;
+            // Refresh the remembered block as the scan passes large
+            // nodes, so the next large request can start there.
+            self.note(node, prev);
             let first = base + HEADER;
             // Layout bounds size and alignment by isize::MAX, so the
             // sum fits usize even when the aligned address would wrap.
             let padding = first.wrapping_neg() & (align - 1);
             if limit - first < size + padding {
+                prev = node;
                 link = &raw mut (*node).next;
                 continue;
             }
@@ -202,15 +392,32 @@ impl State {
             }
             if start - base >= MIN {
                 node.write(Free { end: start, next });
+                if self.big == node && start - base < LARGE {
+                    self.big = null_mut();
+                    self.big_prev = null_mut();
+                }
+                self.reparent(next, node);
+                if next != node && !next.is_null() {
+                    self.note(next, node);
+                }
             } else {
                 start = base;
                 *link = next;
                 self.blocks -= 1;
+                self.forget(node);
+                self.reparent(next, prev);
+                if !next.is_null() {
+                    self.note(next, prev);
+                }
             }
             self.free -= end - start;
             ((user - HEADER) as *mut Allocation).write(Allocation { start, end });
+            #[cfg(feature = "scan-stats")]
+            self.counted(0, scanned);
             return Some(user as *mut u8);
         }
+        #[cfg(feature = "scan-stats")]
+        self.counted(0, scanned);
         None
     }
 
@@ -227,23 +434,47 @@ impl State {
         }
 
         let mut link = &raw mut self.head;
-        while !(*link).is_null() && (*link as usize) < old {
+        let mut prev: *mut Free = null_mut();
+        if !self.hint.is_null() && (self.hint as usize) < old {
+            prev = self.hint;
+            link = &raw mut (*self.hint).next;
+        }
+        #[cfg(feature = "scan-stats")]
+        let mut scanned = 0usize;
+        while !(*link).is_null() {
+            #[cfg(feature = "scan-stats")]
+            {
+                scanned += 1;
+            }
+            if (*link as usize) >= old {
+                break;
+            }
+            prev = *link;
             link = &raw mut (**link).next;
         }
+        #[cfg(feature = "scan-stats")]
+        self.counted(2, scanned);
         let node = *link;
         if node as usize != old || (*node).end < end {
             return false;
         }
         let Free { end: limit, next } = node.read();
+        self.forget(node);
         if limit - end >= MIN {
             let tail = end as *mut Free;
             tail.write(Free { end: limit, next });
             *link = tail;
             allocation.end = end;
+            self.reparent(next, tail);
+            self.note(tail, prev);
         } else {
             *link = next;
             self.blocks -= 1;
             allocation.end = limit;
+            self.reparent(next, prev);
+            if !next.is_null() {
+                self.note(next, prev);
+            }
         }
         self.free -= allocation.end - old;
         true

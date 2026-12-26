@@ -38,3 +38,41 @@ comparison. A live neighbor can still force a move.
 These synthetic results exclude the kernel and device. Before adopting
 the heap in a service, check actual low-memory decisions and restart
 behavior in the guest on both ARM targets.
+
+## Worst-case scan under checkerboard fragmentation
+
+First-fit alloc, sorted-insert free and resize growth are each
+O(free blocks). `examples/violet_worst_case.rs` builds the bad case:
+a fixed pool filled with 24-byte allocations (40-byte extents),
+every other one freed, plus a 16 KiB tail block — 2,048 holes that
+cannot serve a 64-byte request, which only the tail can. Exact
+nodes-examined counts come from the `scan-stats` Cargo feature
+(`cargo run --release --features scan-stats --example
+violet_worst_case`); times are median batch means on a small shared
+VM (~1.5 CPUs), so treat the counts as the result and the times as
+scale only. Before = main at 00b089a, after = remembered-large-block
+plus insert/resize hint.
+
+| Operation (2,048 holes) | Nodes examined before | After | Median before | After |
+| --- | ---: | ---: | ---: | ---: |
+| 24 B alloc+free (fits first hole) | 1 / 1 | 1 / 1 | 17.8 ns | 19.1 ns |
+| 64 B alloc+free (only tail fits) | 2,049 / 2,049 | 1 / 2 | 6,545 ns | 20.4 ns |
+| Resize 64 B <-> 4 KiB in place | 2,049 / 2,049 | 1 / 1 | 7,292 ns | 22.4 ns |
+| Failing 32 KiB alloc | 2,049 | 2,049 | 2,912 ns | 2,869 ns |
+
+Counts and times are flat in hole count after (512/1,024/2,048 holes
+all ~20 ns for the 64-byte cycle, versus 1,615/3,326/6,545 ns
+before). Small requests were already O(1) when a hole fits; they pay
+~1 ns for hint maintenance. Failure is not bounded: proving nothing
+fits still scans every block. Bounding that needs a max-block index,
+not a hint.
+
+The large-request shortcut remembers one free block of extent
+>= 128 bytes (and its predecessor) and carves requests >= 64 bytes
+from its start, exactly as first-fit would carve that block, so
+in-place growth and capacity are unchanged: `violet_metrics` churn
+below-threshold samples 7,472 -> 7,465, failures 0, growth in-place
+640/640 before and after. The trade-off is placement: a large
+request may skip an earlier hole that would have fit it, preserving
+that hole for small requests. Hints are cleared whenever their node
+leaves the free list.
