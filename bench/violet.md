@@ -38,3 +38,27 @@ comparison. A live neighbor can still force a move.
 These synthetic results exclude the kernel and device. Before adopting
 the heap in a service, check actual low-memory decisions and restart
 behavior in the guest on both ARM targets.
+
+## Failing allocations under fragmentation
+
+A request that fits nowhere used to scan every free range, so an
+oversized request under pool pressure cost more the more fragmented the
+pool was. The heap now caches an upper bound on the largest free extent
+(`largest_free_at_most`): a request needing more than the bound fails
+without scanning. The bound never underestimates, so no servable request
+is rejected; it may overestimate after the largest extent is carved
+mid-list, in which case one failing scan refreshes it to exact. Scans
+that walk the whole list (a failure, or an allocation served by the
+last extent) also refresh it, and operations that leave a known largest
+extent alone preserve exactness. A request that fails only on alignment
+padding still scans, since its size alone is under the bound.
+
+`cargo run --release --example violet_fail_bench` builds a checkerboard
+(24 B allocations, every other freed, 16 KiB tail) and probes with a
+32 KiB request that can never fit. On a small shared VM (not device
+hardware), steady-state failing probes went from 710 / 1,476 / 2,878 ns
+at 512 / 1,024 / 2,048 holes to 8-9 ns flat, with zero scanning probes
+in 10,000 steady and 10,000 small-churn-interleaved probes at each size;
+the bound was already exact (16,384) before the first probe because
+setup allocations carved the last extent. Treat the times as scale
+only; the scan counts and bound values are exact.

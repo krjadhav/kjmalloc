@@ -186,3 +186,55 @@ fn unaligned_region_keeps_both_guard_bytes() {
     }
     assert_eq!((pool[0], pool[1025]), (0xac, 0xac));
 }
+
+#[test]
+fn oversized_bound_refreshes_without_false_negatives() {
+    // Extents are size + 16 B header: x 4112, y 12304, z 4112, tail 12240.
+    let mut pool = [0u64; 4096];
+    let bytes = size_of_val(&pool);
+    let heap = Heap::new();
+    let lay = |size| Layout::from_size_align(size, 8).unwrap();
+    unsafe {
+        heap.add(pool.as_mut_ptr() as usize, bytes);
+        assert_eq!(heap.largest_free_at_most(), bytes);
+        let x = heap.alloc(lay(4096));
+        let y = heap.alloc(lay(12288));
+        let z = heap.alloc(lay(4096));
+        assert!(!x.is_null() && !y.is_null() && !z.is_null());
+        // Each allocation carved the last (only) extent, refreshing exact.
+        assert_eq!(heap.largest_free_at_most(), 12240);
+        heap.dealloc(y, lay(12288));
+        assert_eq!(heap.largest_free_at_most(), 12304);
+        // Oversized: rejected from the bound alone, bound unchanged.
+        assert!(heap.alloc(lay(16384)).is_null());
+        assert_eq!(heap.largest_free_at_most(), 12304);
+        // Carving the largest extent mid-list makes the bound stale-high:
+        // a 12288 request is under it yet fits nowhere (pieces 4096 and
+        // 12240), so it scans once and refreshes the bound to exact.
+        let w = heap.alloc(lay(8192));
+        assert!(!w.is_null());
+        assert_eq!(heap.largest_free_at_most(), 12304);
+        assert!(heap.alloc(lay(12288)).is_null());
+        assert_eq!(heap.largest_free_at_most(), 12240);
+        assert!(heap.alloc(lay(12288)).is_null());
+        assert_eq!(heap.largest_free_at_most(), 12240);
+        // Boundary: size + header == bound must never be rejected.
+        let tail = heap.alloc(lay(12224));
+        assert!(!tail.is_null());
+        heap.dealloc(tail, lay(12224));
+        assert_eq!(heap.largest_free_at_most(), 12240);
+        // Small churn away from the largest extent keeps the bound exact.
+        let small = heap.alloc(lay(24));
+        assert!(!small.is_null());
+        heap.dealloc(small, lay(24));
+        assert_eq!(heap.largest_free_at_most(), 12240);
+        heap.dealloc(w, lay(8192));
+        heap.dealloc(x, lay(4096));
+        heap.dealloc(z, lay(4096));
+        assert_eq!(heap.stats(), (1, bytes));
+        assert_eq!(heap.largest_free_at_most(), bytes);
+        heap.reset();
+        assert_eq!(heap.largest_free_at_most(), 0);
+        assert!(heap.alloc(lay(24)).is_null());
+    }
+}

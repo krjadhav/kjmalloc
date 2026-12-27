@@ -45,6 +45,17 @@ struct State {
     total: usize,
     free: usize,
     blocks: usize,
+    // Upper bound on the largest free extent: never below the true
+    // maximum, so a request needing more than this fails without a scan.
+    // It may overestimate after the largest extent is carved; a scan that
+    // walks the whole list (a failed allocation, or one served by the
+    // last block) refreshes it to the exact maximum. `max_exact` records
+    // whether it is currently exact, in which case `max_start` is the
+    // start of a largest extent (0 when there is none) and operations
+    // that leave that extent alone preserve exactness.
+    max_len: usize,
+    max_start: usize,
+    max_exact: bool,
 }
 
 /// A first-fit heap that coalesces adjacent free ranges.
@@ -131,6 +142,19 @@ impl Heap {
     pub fn stats(&self) -> (usize, usize) {
         self.locked(|s| (s.blocks, s.free))
     }
+
+    /// Upper bound on the largest single free range, in constant time.
+    ///
+    /// The bound never underestimates: a request whose size alone exceeds
+    /// it cannot fit in any free range and fails without scanning the
+    /// list, so callers under pool pressure can decide to reclaim or
+    /// degrade before trying. It may overestimate after the largest
+    /// range is partly carved, until a scan refreshes it; it is exact
+    /// after a failed allocation. It is not a promise that a request
+    /// under the bound fits: header and alignment padding still apply.
+    pub fn largest_free_at_most(&self) -> usize {
+        self.locked(|s| s.max_len)
+    }
 }
 
 impl State {
@@ -139,7 +163,18 @@ impl State {
         total: 0,
         free: 0,
         blocks: 0,
+        max_len: 0,
+        max_start: 0,
+        max_exact: true,
     };
+
+    // Record an extent seen by a whole-list scan as a candidate maximum.
+    fn note_max(&mut self, start: usize, len: usize) {
+        if len > self.max_len {
+            self.max_len = len;
+            self.max_start = start;
+        }
+    }
 
     // Caller holds the lock and returns a disjoint interval of at least MIN.
     unsafe fn insert(&mut self, start: usize, mut end: usize) {
@@ -155,9 +190,10 @@ impl State {
             next = (*next).next;
             self.blocks -= 1;
         }
-        if !prev.is_null() && (*prev).end == start {
+        let merged = if !prev.is_null() && (*prev).end == start {
             (*prev).end = end;
             (*prev).next = next;
+            prev as usize
         } else {
             let node = start as *mut Free;
             node.write(Free { end, next });
@@ -167,6 +203,16 @@ impl State {
                 (*prev).next = node;
             }
             self.blocks += 1;
+            start
+        };
+        // A merged extent at least the old bound is the exact maximum:
+        // every other extent was at most the bound. A smaller merged
+        // extent cannot have consumed a largest extent (merging only
+        // grows it), so exactness and the bound both survive.
+        if end - merged >= self.max_len {
+            self.max_len = end - merged;
+            self.max_start = merged;
+            self.max_exact = true;
         }
     }
 
@@ -175,7 +221,16 @@ impl State {
     unsafe fn take(&mut self, layout: Layout) -> Option<*mut u8> {
         let size = layout.size().next_multiple_of(ALIGN);
         let align = layout.align().max(ALIGN);
+        // Fitting needs size + header + padding inside one extent, and
+        // padding is never negative, so this rejects only requests no
+        // extent could serve. It never rejects a servable request.
+        if size + HEADER > self.max_len {
+            return None;
+        }
         let mut link = &raw mut self.head;
+        // Largest extent skipped so far; a whole-list scan refreshes the
+        // bound from these plus any surviving pieces of the carved block.
+        let (mut seen_len, mut seen_start) = (0, 0);
         while !(*link).is_null() {
             let node = *link;
             let base = node as usize;
@@ -185,32 +240,62 @@ impl State {
             // sum fits usize even when the aligned address would wrap.
             let padding = first.wrapping_neg() & (align - 1);
             if limit - first < size + padding {
+                if limit - base > seen_len {
+                    seen_len = limit - base;
+                    seen_start = base;
+                }
                 link = &raw mut (*node).next;
                 continue;
             }
+            let last = (*node).next.is_null();
             let user = first + padding;
             let mut end = user + size;
             let mut start = user - HEADER;
             let mut next = (*node).next;
+            let mut tail_len = 0;
             if limit - end >= MIN {
                 let tail = end as *mut Free;
                 tail.write(Free { end: limit, next });
                 next = tail;
+                tail_len = limit - end;
                 self.blocks += 1;
             } else {
                 end = limit;
             }
+            let mut prefix_len = 0;
             if start - base >= MIN {
                 node.write(Free { end: start, next });
+                prefix_len = start - base;
             } else {
                 start = base;
                 *link = next;
                 self.blocks -= 1;
             }
+            if last {
+                // Every extent was seen: the exact maximum is the best
+                // skipped extent or surviving piece of the carved block.
+                self.max_len = seen_len;
+                self.max_start = seen_start;
+                self.note_max(base, prefix_len);
+                self.note_max(end, tail_len);
+                self.max_exact = true;
+            } else if !(self.max_exact && base != self.max_start) {
+                // Carving a non-largest extent leaves an exact maximum
+                // untouched; anything else may have shrunk the largest
+                // extent, so the bound stays but stops being exact.
+                self.max_exact = false;
+            }
             self.free -= end - start;
             ((user - HEADER) as *mut Allocation).write(Allocation { start, end });
             return Some(user as *mut u8);
         }
+        // The scan saw every extent and none fit: refresh to exact, so
+        // the next oversized request fails above without scanning. A
+        // request that only fails on alignment padding still rescans,
+        // because its size alone is under the bound.
+        self.max_len = seen_len;
+        self.max_start = seen_start;
+        self.max_exact = true;
         None
     }
 
@@ -227,7 +312,13 @@ impl State {
         }
 
         let mut link = &raw mut self.head;
+        let (mut seen_len, mut seen_start) = (0, 0);
         while !(*link).is_null() && (*link as usize) < old {
+            let base = *link as usize;
+            if (**link).end - base > seen_len {
+                seen_len = (**link).end - base;
+                seen_start = base;
+            }
             link = &raw mut (**link).next;
         }
         let node = *link;
@@ -235,15 +326,26 @@ impl State {
             return false;
         }
         let Free { end: limit, next } = node.read();
+        let mut tail_len = 0;
         if limit - end >= MIN {
             let tail = end as *mut Free;
             tail.write(Free { end: limit, next });
             *link = tail;
+            tail_len = limit - end;
             allocation.end = end;
         } else {
             *link = next;
             self.blocks -= 1;
             allocation.end = limit;
+        }
+        if next.is_null() {
+            // Every extent was seen, as in take's whole-list scan.
+            self.max_len = seen_len;
+            self.max_start = seen_start;
+            self.note_max(end, tail_len);
+            self.max_exact = true;
+        } else if !(self.max_exact && old != self.max_start) {
+            self.max_exact = false;
         }
         self.free -= allocation.end - old;
         true
