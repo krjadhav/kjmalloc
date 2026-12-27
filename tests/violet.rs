@@ -186,3 +186,95 @@ fn unaligned_region_keeps_both_guard_bytes() {
     }
     assert_eq!((pool[0], pool[1025]), (0xac, 0xac));
 }
+
+#[test]
+fn checkerboard_large_requests_stay_bounded() {
+    // 512 holes of 40-byte extent plus a 16 KiB tail block. A 64-byte
+    // request fits only the tail; freeing it inserts at the far end.
+    // The remembered large block and insert hint must keep both
+    // operations from scanning every hole, without changing which
+    // allocation first-fit would have made.
+    let holes = 512usize;
+    let n = holes * 2;
+    let pool_bytes = n * 40 + 16_384;
+    let mut pool = vec![0u64; pool_bytes / 8];
+    let base = pool.as_mut_ptr() as usize;
+    let heap = Heap::new();
+    let small = Layout::from_size_align(24, 8).unwrap();
+    let large = Layout::from_size_align(64, 8).unwrap();
+    unsafe {
+        heap.add(base, pool_bytes);
+        let mut ptrs = Vec::new();
+        for _ in 0..n {
+            let p = heap.alloc(small);
+            assert!(!p.is_null());
+            ptrs.push(p);
+        }
+        let guard = heap.alloc(small);
+        assert!(!guard.is_null());
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 1 {
+                heap.dealloc(p, small);
+            }
+        }
+        assert_eq!(heap.stats().0, holes + 1);
+        let tail_user = base + n * 40 + 40 + 16;
+
+        #[cfg(feature = "scan-stats")]
+        heap.reset_scan_stats();
+        for _ in 0..3 {
+            let p = heap.alloc(large);
+            assert_eq!(p as usize, tail_user);
+            p.write_bytes(0x5a, 64);
+            heap.dealloc(p, large);
+        }
+        #[cfg(feature = "scan-stats")]
+        {
+            let s = heap.scan_stats();
+            assert!(s.alloc_max <= 1, "alloc_max={}", s.alloc_max);
+            assert!(s.insert_max <= 2, "insert_max={}", s.insert_max);
+        }
+
+        // In-place growth into the tail and shrink back stay bounded.
+        let p = heap.alloc(large);
+        assert_eq!(p as usize, tail_user);
+        #[cfg(feature = "scan-stats")]
+        heap.reset_scan_stats();
+        assert_eq!(heap.realloc(p, large, 4096), p);
+        assert_eq!(
+            heap.realloc(p, Layout::from_size_align(4096, 8).unwrap(), 64),
+            p
+        );
+        #[cfg(feature = "scan-stats")]
+        {
+            let s = heap.scan_stats();
+            assert!(s.resize_max <= 1, "resize_max={}", s.resize_max);
+            assert!(s.insert_max <= 1, "insert_max={}", s.insert_max);
+        }
+        heap.dealloc(p, large);
+
+        // Consuming the tail invalidates the remembered block: the
+        // next large request must fail by scanning, not dangle, and
+        // freeing the tail makes large requests work again.
+        let huge = Layout::from_size_align(16_300, 8).unwrap();
+        let q = heap.alloc(huge);
+        assert!(!q.is_null());
+        #[cfg(feature = "scan-stats")]
+        heap.reset_scan_stats();
+        assert!(heap.alloc(large).is_null());
+        #[cfg(feature = "scan-stats")]
+        assert_eq!(heap.scan_stats().alloc_max, heap.stats().0);
+        heap.dealloc(q, huge);
+        let p = heap.alloc(large);
+        assert_eq!(p as usize, tail_user);
+        heap.dealloc(p, large);
+
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 0 {
+                heap.dealloc(p, small);
+            }
+        }
+        heap.dealloc(guard, small);
+        assert_eq!(heap.stats(), (1, pool_bytes));
+    }
+}

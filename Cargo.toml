@@ -9,6 +9,8 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 preload = []
+# Count free-list nodes examined by the VioletOS heap (src/violet.rs).
+scan-stats = []
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
 libc = "0.2"
