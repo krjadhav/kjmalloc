@@ -278,3 +278,107 @@ fn checkerboard_large_requests_stay_bounded() {
         assert_eq!(heap.stats(), (1, pool_bytes));
     }
 }
+
+#[test]
+fn small_churn_preserves_large_extent() {
+    // An 8 KiB extent at the head of the pool (an evicted cached
+    // app), then 128 exact 40-byte holes. Allocating 64 small
+    // objects and freeing every other one must use the holes, not
+    // carve the large extent: first-fit placement there leaves a
+    // 5,648-byte tail and the 6 KiB request below fails despite
+    // ~13 KiB free. With the small-hole hint it succeeds, and
+    // freeing everything restores the starting state exactly.
+    let app = 8192usize;
+    let fillers = 256usize;
+    let pool_bytes = app + 16 + 40 + fillers * 40;
+    let mut pool = vec![0u64; pool_bytes / 8];
+    let base = pool.as_mut_ptr() as usize;
+    let heap = Heap::new();
+    let small = Layout::from_size_align(24, 8).unwrap();
+    unsafe {
+        heap.add(base, pool_bytes);
+        let cached = heap.alloc(Layout::from_size_align(app, 8).unwrap());
+        let guard = heap.alloc(small);
+        assert!(!cached.is_null() && !guard.is_null());
+        let mut ptrs = Vec::new();
+        for _ in 0..fillers {
+            let p = heap.alloc(small);
+            assert!(!p.is_null());
+            ptrs.push(p);
+        }
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 1 {
+                heap.dealloc(p, small);
+            }
+        }
+        heap.dealloc(cached, Layout::from_size_align(app, 8).unwrap());
+        let start = heap.stats();
+        assert_eq!(start.0, fillers / 2 + 1);
+
+        #[cfg(feature = "scan-stats")]
+        heap.reset_scan_stats();
+        let mut churn = Vec::new();
+        for _ in 0..64 {
+            let p = heap.alloc(small);
+            assert!(!p.is_null());
+            assert!(p > guard, "small churn carved the large extent");
+            churn.push(p);
+        }
+        for (i, &p) in churn.iter().enumerate() {
+            if i % 2 == 1 {
+                heap.dealloc(p, small);
+            }
+        }
+        let large_layout = Layout::from_size_align(6144, 8).unwrap();
+        let large = heap.alloc(large_layout);
+        assert!(!large.is_null(), "large request fragmented away");
+        heap.dealloc(large, large_layout);
+        for (i, &p) in churn.iter().enumerate() {
+            if i % 2 == 0 {
+                heap.dealloc(p, small);
+            }
+        }
+        assert_eq!(heap.stats(), start);
+        #[cfg(feature = "scan-stats")]
+        {
+            let s = heap.scan_stats();
+            assert!(s.alloc_max <= 1, "alloc_max={}", s.alloc_max);
+            assert!(s.insert_max <= 3, "insert_max={}", s.insert_max);
+        }
+
+        // A request the hinted hole cannot serve falls back to the
+        // scan and carves the large extent, as first-fit would.
+        let medium = Layout::from_size_align(48, 8).unwrap();
+        let p = heap.alloc(medium);
+        assert!(!p.is_null() && p < guard);
+        heap.dealloc(p, medium);
+        // So does one whose alignment padding exceeds the hole.
+        let aligned = Layout::from_size_align(24, 4096).unwrap();
+        let p = heap.alloc(aligned);
+        assert!(!p.is_null());
+        assert_eq!(p.addr() % 4096, 0);
+        heap.dealloc(p, aligned);
+        assert_eq!(heap.stats(), start);
+
+        // Exhausting the holes falls back to the large extent;
+        // small allocations still all succeed.
+        let mut many = Vec::new();
+        for _ in 0..200 {
+            let p = heap.alloc(small);
+            assert!(!p.is_null());
+            many.push(p);
+        }
+        for p in many {
+            heap.dealloc(p, small);
+        }
+        assert_eq!(heap.stats(), start);
+
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 0 {
+                heap.dealloc(p, small);
+            }
+        }
+        heap.dealloc(guard, small);
+        assert_eq!(heap.stats(), (1, pool_bytes));
+    }
+}

@@ -54,6 +54,13 @@ struct State {
     // predecessor is unknown and the fast path must not be used.
     big: *mut Free,
     big_prev: *mut Free,
+    // A remembered free node with extent < LARGE, or null, with the
+    // same predecessor convention as big. Small requests carve it
+    // instead of first-fitting into a large extent, so short-lived
+    // churn with exact-size holes available does not fragment the
+    // one extent a later large request (a relaunched app) needs.
+    small: *mut Free,
+    small_prev: *mut Free,
     // Predecessor of the last inserted extent, or null. Sorted insert
     // and resize start here when it lies before the target, so freeing
     // or resizing near recent activity does not rescan every hole.
@@ -185,6 +192,8 @@ impl State {
         head: null_mut(),
         big: null_mut(),
         big_prev: null_mut(),
+        small: null_mut(),
+        small_prev: null_mut(),
         hint: null_mut(),
         total: 0,
         free: 0,
@@ -207,17 +216,46 @@ impl State {
             self.big = null_mut();
             self.big_prev = null_mut();
         }
+        if self.small == node || self.small_prev == node {
+            self.small = null_mut();
+            self.small_prev = null_mut();
+        }
         if self.hint == node {
             self.hint = null_mut();
         }
     }
 
-    // Remember a free node large enough to serve large requests.
-    // prev is its predecessor, or node itself when unknown.
+    // Remember a free node by size class: large enough to serve
+    // large requests, or small enough to prefer for small ones.
+    // prev is its predecessor, or node itself when unknown. A node
+    // that changed class (merged or carved) leaves the other hint.
+    // The small hint keeps the earliest small extent seen rather
+    // than the most recent: carving it notes its successor, so the
+    // hint chains forward through the holes, and freeing a hole
+    // before it pulls it back. Remembering the last hole freed
+    // instead would lose the hint when that hole is carved and has
+    // no successor, even with earlier holes still free.
     unsafe fn note(&mut self, node: *mut Free, prev: *mut Free) {
-        if (*node).end - node as usize >= LARGE {
+        let extent = (*node).end - node as usize;
+        if extent >= LARGE {
             self.big = node;
             self.big_prev = prev;
+            if self.small == node {
+                self.small = null_mut();
+                self.small_prev = null_mut();
+            }
+        } else {
+            if self.big == node {
+                self.big = null_mut();
+                self.big_prev = null_mut();
+            }
+            let keep = !self.small.is_null()
+                && self.small != node
+                && (self.small as usize) < node as usize;
+            if !keep {
+                self.small = node;
+                self.small_prev = prev;
+            }
         }
     }
 
@@ -225,6 +263,9 @@ impl State {
     fn reparent(&mut self, next: *mut Free, prev: *mut Free) {
         if !self.big.is_null() && next == self.big {
             self.big_prev = prev;
+        }
+        if !self.small.is_null() && next == self.small {
+            self.small_prev = prev;
         }
     }
 
@@ -305,12 +346,22 @@ impl State {
         let size = layout.size().next_multiple_of(ALIGN);
         let align = layout.align().max(ALIGN);
         // Large requests go straight to the remembered large block
-        // instead of scanning past small holes that cannot fit them.
-        // The allocation is carved from the block's start, exactly as
-        // first-fit would carve it, so in-place growth into the
-        // surviving tail still works and no prefix splinter remains.
-        if size >= LARGE_REQUEST && !self.big.is_null() && self.big_prev != self.big {
-            let node = self.big;
+        // instead of scanning past small holes that cannot fit them;
+        // small requests go straight to the remembered small hole
+        // instead of carving the large block first-fit would reach
+        // first. Either way the allocation is carved from the
+        // block's start, exactly as first-fit would carve it, so
+        // in-place growth into the surviving tail still works and
+        // no prefix splinter remains. A hint that does not fit
+        // (too small, or alignment padding) falls through to the
+        // scan, which re-notes hints as it passes nodes.
+        let (hinted, hinted_prev) = if size >= LARGE_REQUEST {
+            (self.big, self.big_prev)
+        } else {
+            (self.small, self.small_prev)
+        };
+        if !hinted.is_null() && hinted_prev != hinted {
+            let node = hinted;
             let base = node as usize;
             let limit = (*node).end;
             let first = base + HEADER;
@@ -320,7 +371,7 @@ impl State {
                 let mut end = user + size;
                 let mut start = user - HEADER;
                 let mut next = (*node).next;
-                let prev = self.big_prev;
+                let prev = hinted_prev;
                 self.forget(node);
                 if limit - end >= MIN {
                     let tail = end as *mut Free;
@@ -392,10 +443,8 @@ impl State {
             }
             if start - base >= MIN {
                 node.write(Free { end: start, next });
-                if self.big == node && start - base < LARGE {
-                    self.big = null_mut();
-                    self.big_prev = null_mut();
-                }
+                // The surviving prefix may have changed size class.
+                self.note(node, prev);
                 self.reparent(next, node);
                 if next != node && !next.is_null() {
                     self.note(next, node);

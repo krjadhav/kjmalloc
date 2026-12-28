@@ -76,3 +76,40 @@ below-threshold samples 7,472 -> 7,465, failures 0, growth in-place
 request may skip an earlier hole that would have fit it, preserving
 that hole for small requests. Hints are cleared whenever their node
 leaves the free list.
+
+## Fragmentation under mixed lifetimes
+
+`examples/violet_fragmentation.rs` models an evicted cached app: a
+64 KiB free extent at the head of the pool, then 2,048 exact
+40-byte holes from short-lived 24-byte allocations. Each cycle
+allocates 1,024 small (24-byte) objects, frees every other one
+(half stay live), then asks for 48 KiB with 147,472 bytes free.
+First-fit small placement carves the large extent, the live half
+pins holes inside it, and the large request fails every cycle.
+Remembering the earliest small hole (the mirror of the remembered
+large block) and serving requests under 64 bytes from it preserves
+the extent: carving the hint notes its successor, so it chains
+through the holes, and freeing an earlier hole pulls it back. A
+hint that cannot serve a request (too small, alignment padding,
+holes exhausted) falls back to the first-fit scan unchanged.
+
+| Exact-holes cycle (420 cycles) | Before | After |
+| --- | ---: | ---: |
+| 48 KiB request succeeded | 0/420 | 420/420 |
+| Alloc nodes scanned / cycle | 3,584 | 1,025 |
+| Alloc max nodes examined | 2,560 | 1 |
+| Insert nodes scanned / cycle | 1,536 | 2,560 |
+| Insert max nodes examined | 2 | 3 |
+| Cycle median (shared VM, scale only) | ~27.4 µs | ~24.4 µs |
+
+The insert cost is the trade: freeing churn objects among the
+remaining holes scans ~2.5 nodes each instead of ~1.5 in the
+carved extent, still bounded by the hole spacing here, while the
+failing large scan (2,560 nodes) disappears. With no exact holes
+the same cycle is unchanged in every count (large request 0/420
+both ways; small churn falls back to the large extent), and
+`violet_metrics` is unchanged except below-threshold samples
+7,465 -> 7,464 (peak, failures 0, in-place 640/640 identical).
+Worst-case checkerboard counts are likewise identical; small-cycle
+time moved ~21.6 -> ~22.8 ns on the shared VM, within noise but
+consistent with hint maintenance on each insert.
