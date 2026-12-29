@@ -278,3 +278,77 @@ fn checkerboard_large_requests_stay_bounded() {
         assert_eq!(heap.stats(), (1, pool_bytes));
     }
 }
+
+#[test]
+fn interleaved_distant_frees_stay_bounded() {
+    // Checkerboard pool, then free live blocks alternating between
+    // two distant clusters. One insert hint thrashes between the
+    // regions and every free scans across the holes between them;
+    // remembering both regions' predecessors keeps each free local.
+    let slots = 4096usize;
+    let pool_bytes = slots * 40;
+    let mut pool = vec![0u64; pool_bytes / 8];
+    let base = pool.as_mut_ptr() as usize;
+    let heap = Heap::new();
+    let small = Layout::from_size_align(24, 8).unwrap();
+    unsafe {
+        heap.add(base, pool_bytes);
+        let mut ptrs = Vec::new();
+        for _ in 0..slots {
+            let p = heap.alloc(small);
+            assert!(!p.is_null());
+            ptrs.push(p);
+        }
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 1 {
+                heap.dealloc(p, small);
+            }
+        }
+        // Live even slots in each cluster, freed round-robin after
+        // one warmup free per cluster populates both hints.
+        let cluster = |start: usize| (0..64).map(|i| start + 2 * i).collect::<Vec<_>>();
+        let (a, b) = (cluster(512), cluster(3328));
+        let mut freed = vec![false; slots];
+        for &i in &[a[0], b[0]] {
+            heap.dealloc(ptrs[i], small);
+            freed[i] = true;
+        }
+        #[cfg(feature = "scan-stats")]
+        heap.reset_scan_stats();
+        for i in 1..64 {
+            for &slot in &[a[i], b[i]] {
+                heap.dealloc(ptrs[slot], small);
+                freed[slot] = true;
+            }
+        }
+        #[cfg(feature = "scan-stats")]
+        {
+            let s = heap.scan_stats();
+            assert!(s.insert_max <= 2, "insert_max={}", s.insert_max);
+            assert!(
+                s.insert_scanned <= 2 * 126,
+                "insert_scanned={}",
+                s.insert_scanned
+            );
+        }
+
+        // Consuming free extents that hints point at must not leave
+        // a dangling hint: allocate through the low cluster, free
+        // everything, and the pool coalesces back to one range.
+        let mut taken = Vec::new();
+        for _ in 0..600 {
+            let p = heap.alloc(small);
+            assert!(!p.is_null());
+            taken.push(p);
+        }
+        for p in taken {
+            heap.dealloc(p, small);
+        }
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 0 && !freed[i] {
+                heap.dealloc(p, small);
+            }
+        }
+        assert_eq!(heap.stats(), (1, pool_bytes));
+    }
+}

@@ -54,12 +54,15 @@ struct State {
     // predecessor is unknown and the fast path must not be used.
     big: *mut Free,
     big_prev: *mut Free,
-    // Predecessor of the last inserted extent, or null. Sorted insert
-    // and resize start here when it lies before the target, so freeing
-    // or resizing near recent activity does not rescan every hole.
-    // Both hints are cleared whenever their node leaves the free list;
-    // a node that merely shrinks or grows in place stays valid.
-    hint: *mut Free,
+    // Predecessors of the last two inserted extents, most recent
+    // first, or null. Sorted insert and resize start from the
+    // greatest hint before the target, so freeing or resizing near
+    // recent activity does not rescan every hole. Two entries keep
+    // interleaved frees from two distant regions (say UI churn low
+    // in the pool and voice churn high in it) from thrashing one
+    // hint. Hints are cleared whenever their node leaves the free
+    // list; a node that merely shrinks or grows in place stays valid.
+    hints: [*mut Free; 2],
     total: usize,
     free: usize,
     blocks: usize,
@@ -185,7 +188,7 @@ impl State {
         head: null_mut(),
         big: null_mut(),
         big_prev: null_mut(),
-        hint: null_mut(),
+        hints: [null_mut(), null_mut()],
         total: 0,
         free: 0,
         blocks: 0,
@@ -207,8 +210,33 @@ impl State {
             self.big = null_mut();
             self.big_prev = null_mut();
         }
-        if self.hint == node {
-            self.hint = null_mut();
+        for hint in &mut self.hints {
+            if *hint == node {
+                *hint = null_mut();
+            }
+        }
+    }
+
+    // Greatest remembered predecessor before target, or null to scan
+    // from the head. Any hint still in the list is a valid scan
+    // start: the list is address-sorted, so scanning forward from
+    // it reaches the insertion point.
+    fn hint_before(&self, target: usize) -> *mut Free {
+        let mut best: *mut Free = null_mut();
+        for hint in self.hints {
+            if !hint.is_null() && (hint as usize) < target && (hint as usize) > best as usize {
+                best = hint;
+            }
+        }
+        best
+    }
+
+    // Remember an inserted extent's predecessor, keeping the previous
+    // distinct region in the second slot.
+    fn remember(&mut self, prev: *mut Free) {
+        if self.hints[0] != prev {
+            self.hints[1] = self.hints[0];
+            self.hints[0] = prev;
         }
     }
 
@@ -247,8 +275,9 @@ impl State {
         let mut before: *mut Free = null_mut();
         let mut before_known = true;
         let mut next = self.head;
-        if !self.hint.is_null() && (self.hint as usize) < start {
-            prev = self.hint;
+        let hint = self.hint_before(start);
+        if !hint.is_null() {
+            prev = hint;
             before_known = false;
             next = (*prev).next;
         }
@@ -292,10 +321,10 @@ impl State {
             self.reparent(next, node);
             self.note(node, prev);
         }
-        // Keep an older locality hint rather than clearing it when
+        // Keep older locality hints rather than clearing them when
         // this insert landed at the head.
         if !prev.is_null() {
-            self.hint = prev;
+            self.remember(prev);
         }
     }
 
@@ -435,9 +464,10 @@ impl State {
 
         let mut link = &raw mut self.head;
         let mut prev: *mut Free = null_mut();
-        if !self.hint.is_null() && (self.hint as usize) < old {
-            prev = self.hint;
-            link = &raw mut (*self.hint).next;
+        let hint = self.hint_before(old);
+        if !hint.is_null() {
+            prev = hint;
+            link = &raw mut (*hint).next;
         }
         #[cfg(feature = "scan-stats")]
         let mut scanned = 0usize;

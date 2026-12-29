@@ -76,3 +76,36 @@ below-threshold samples 7,472 -> 7,465, failures 0, growth in-place
 request may skip an earlier hole that would have fit it, preserving
 that hole for small requests. Hints are cleared whenever their node
 leaves the free list.
+
+## Insert locality when frees interleave between distant regions
+
+Sorted insert starts from a remembered predecessor hint. With one
+hint, interleaving frees from two distant regions of a fragmented
+pool (UI churn low in the pool, voice/agent churn high in it)
+thrashes it: every free scans from the head or across the holes
+between the regions. `examples/violet_insert_locality.rs` builds
+4,096 checkerboard holes, then frees 256 live blocks per cluster
+round-robin after a one-free-per-cluster warmup. Exact counts from
+`scan-stats`; times are median per-free batch means on a small
+shared VM, scale only. Before = main at e262ed9, after = two-entry
+hint cache (both regions' predecessors remembered, greatest hint
+before the target wins).
+
+| Scenario | Nodes/free before | After | Median before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Single region ascending (control) | 1.00 | 1.00 | 10.9 ns | 11.5 ns |
+| Two regions interleaved | 1,600.50 | 1.00 | 2,246 ns | 11.5 ns |
+| Three regions interleaved (bound) | 1,024.33 | 1,024.33 | 1,451 ns | ~1,450 ns |
+| Single region descending (limitation) | 3,456.00 | 3,456.00 | 4,772 ns | ~4,770 ns |
+
+The cache is exactly two regions deep: three interleaved regions
+thrash it the same way one hint thrashes on two, and descending
+frees still scan from the head because every remembered predecessor
+lies above the next target. Bounding those needs a different
+structure (checkpoints or an index), not more hints. Placement is
+unchanged apart from second-order effects through the large-block
+hint's predecessor knowledge: `violet_metrics` churn peak
+63,154,360 -> 63,154,408 bytes, below-threshold 7,465 -> 7,464,
+failures 0 and in-place resizes 640/640 before and after;
+worst-case checkerboard counts are identical. State grows by one
+pointer; header and API are unchanged.
