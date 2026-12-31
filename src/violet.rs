@@ -33,12 +33,28 @@ const LARGE: usize = 128;
 // Requests at least this large may use the remembered block. Smaller
 // requests keep first-fit, which serves them from the first hole.
 const LARGE_REQUEST: usize = 64;
+// Sparse checkpoints into the free list: one remembered node per
+// 8 KiB address bucket, 32 buckets before addresses alias. Insert
+// and resize scans record the nodes they pass, so a later insert
+// below every hint (descending teardown) or in a third distant
+// region can start within a bucket or two of its target instead
+// of at the head. A checkpoint is only a scan start and must lie
+// below the target; an aliased checkpoint a span away is at worst
+// a distant start. State grows by 32 pointers.
+const CHECKPOINT_SHIFT: usize = 13;
+const CHECKPOINTS: usize = 32;
 
 // Both records live in the region. Addresses are exposed by the caller
 // of add. All extents are half-open and aligned to ALIGN.
 struct Free {
     end: usize,
     next: *mut Free,
+    // Checkpoint slots pointing at this node, one bit per slot.
+    // A node may be recorded for buckets its extent spans, not
+    // only its start bucket, so invalidation needs this reverse
+    // index instead of scanning every slot when a node leaves
+    // the list. Still fits the minimum extent (24 bytes).
+    mask: u32,
 }
 
 struct Allocation {
@@ -63,6 +79,7 @@ struct State {
     // hint. Hints are cleared whenever their node leaves the free
     // list; a node that merely shrinks or grows in place stays valid.
     hints: [*mut Free; 2],
+    checkpoints: [*mut Free; CHECKPOINTS],
     total: usize,
     free: usize,
     blocks: usize,
@@ -189,6 +206,7 @@ impl State {
         big: null_mut(),
         big_prev: null_mut(),
         hints: [null_mut(), null_mut()],
+        checkpoints: [null_mut(); CHECKPOINTS],
         total: 0,
         free: 0,
         blocks: 0,
@@ -203,9 +221,9 @@ impl State {
         },
     };
 
-    // A node is leaving the free list; hints must not dangle into a
-    // live allocation.
-    fn forget(&mut self, node: *mut Free) {
+    // A node is leaving the free list; hints and checkpoints must
+    // not dangle into a live allocation.
+    unsafe fn forget(&mut self, node: *mut Free) {
         if self.big == node || self.big_prev == node {
             self.big = null_mut();
             self.big_prev = null_mut();
@@ -215,17 +233,83 @@ impl State {
                 *hint = null_mut();
             }
         }
+        let mut mask = (*node).mask;
+        while mask != 0 {
+            let index = mask.trailing_zeros() as usize;
+            if self.checkpoints[index] == node {
+                self.checkpoints[index] = null_mut();
+            }
+            mask &= mask - 1;
+        }
+        (*node).mask = 0;
+    }
+
+    // Point a checkpoint slot at a node still in the free list,
+    // keeping the node's reverse-index mask in sync. The previous
+    // checkpoint, if any, is likewise still in the list: forget
+    // clears its slots when it leaves.
+    unsafe fn record(&mut self, index: usize, node: *mut Free) {
+        let old = self.checkpoints[index];
+        if old == node {
+            return;
+        }
+        if !old.is_null() {
+            (*old).mask &= !(1u32 << index);
+        }
+        self.checkpoints[index] = node;
+        (*node).mask |= 1u32 << index;
+    }
+
+    fn bucket(addr: usize) -> usize {
+        (addr >> CHECKPOINT_SHIFT) & (CHECKPOINTS - 1)
+    }
+
+    // Record a node an insert/resize scan passed. Keep the
+    // earliest node seen in each bucket: a later node in the
+    // bucket may lie above the next target there (a long scan to
+    // a higher region passes every bucket below it), which would
+    // poison the checkpoint for that bucket, while the earliest
+    // node is below every target in the bucket and bounds the
+    // scan by the bucket width. Comparing offsets within the
+    // bucket also handles an aliased checkpoint a span away.
+    unsafe fn checkpoint(&mut self, node: *mut Free) {
+        let index = Self::bucket(node as usize);
+        let slot = self.checkpoints[index];
+        let offset = (1usize << CHECKPOINT_SHIFT) - 1;
+        // Same slot means same bucket or an aliased bucket a span
+        // away; a far checkpoint is replaced outright, a near one
+        // only by an earlier node in the bucket.
+        if slot.is_null()
+            || (slot as usize).abs_diff(node as usize) > 2usize << CHECKPOINT_SHIFT
+            || node as usize & offset < slot as usize & offset
+        {
+            self.record(index, node);
+        }
     }
 
     // Greatest remembered predecessor before target, or null to scan
-    // from the head. Any hint still in the list is a valid scan
-    // start: the list is address-sorted, so scanning forward from
-    // it reaches the insertion point.
+    // from the head. Any hint or checkpoint still in the list is a
+    // valid scan start: the list is address-sorted, so scanning
+    // forward from it reaches the insertion point. Only the target's
+    // bucket and the one below it are checked. No distance check:
+    // a predecessor extent spanning many buckets starts far below
+    // the target yet scans in one step, and an aliased checkpoint
+    // a span (256 KiB) below is still a valid, if distant, start
+    // that the greatest-below rule only picks over the head.
     fn hint_before(&self, target: usize) -> *mut Free {
         let mut best: *mut Free = null_mut();
         for hint in self.hints {
             if !hint.is_null() && (hint as usize) < target && (hint as usize) > best as usize {
                 best = hint;
+            }
+        }
+        for back in [0, 1usize << CHECKPOINT_SHIFT] {
+            let Some(addr) = target.checked_sub(back) else {
+                continue;
+            };
+            let node = self.checkpoints[Self::bucket(addr)];
+            if !node.is_null() && (node as usize) < target && (node as usize) > best as usize {
+                best = node;
             }
         }
         best
@@ -291,6 +375,7 @@ impl State {
             if (next as usize) >= start {
                 break;
             }
+            self.checkpoint(next);
             before = prev;
             before_known = true;
             prev = next;
@@ -311,7 +396,7 @@ impl State {
             self.note(prev, if before_known { before } else { prev });
         } else {
             let node = start as *mut Free;
-            node.write(Free { end, next });
+            node.write(Free { end, next, mask: 0 });
             if prev.is_null() {
                 self.head = node;
             } else {
@@ -325,6 +410,14 @@ impl State {
         // this insert landed at the head.
         if !prev.is_null() {
             self.remember(prev);
+            self.checkpoint(prev);
+            // The predecessor extent may span buckets above its
+            // start (a coalesced cluster); record it for the
+            // target's bucket as well, or later inserts there
+            // would miss it and rescan from the head. A future
+            // target below it in that bucket rejects it by
+            // address and falls back to the bucket below.
+            self.record(Self::bucket(start), prev);
         }
     }
 
@@ -353,14 +446,22 @@ impl State {
                 self.forget(node);
                 if limit - end >= MIN {
                     let tail = end as *mut Free;
-                    tail.write(Free { end: limit, next });
+                    tail.write(Free {
+                        end: limit,
+                        next,
+                        mask: 0,
+                    });
                     next = tail;
                     self.blocks += 1;
                 } else {
                     end = limit;
                 }
                 if start - base >= MIN {
-                    node.write(Free { end: start, next });
+                    node.write(Free {
+                        end: start,
+                        next,
+                        mask: 0,
+                    });
                     self.reparent(next, node);
                     self.note(node, prev);
                 } else {
@@ -413,14 +514,24 @@ impl State {
             let mut next = (*node).next;
             if limit - end >= MIN {
                 let tail = end as *mut Free;
-                tail.write(Free { end: limit, next });
+                tail.write(Free {
+                    end: limit,
+                    next,
+                    mask: 0,
+                });
                 next = tail;
                 self.blocks += 1;
             } else {
                 end = limit;
             }
             if start - base >= MIN {
-                node.write(Free { end: start, next });
+                // Prefix splinter stays in the list at the same
+                // address, so its checkpoint slots stay valid.
+                node.write(Free {
+                    end: start,
+                    next,
+                    mask: (*node).mask,
+                });
                 if self.big == node && start - base < LARGE {
                     self.big = null_mut();
                     self.big_prev = null_mut();
@@ -479,6 +590,7 @@ impl State {
             if (*link as usize) >= old {
                 break;
             }
+            self.checkpoint(*link);
             prev = *link;
             link = &raw mut (**link).next;
         }
@@ -488,11 +600,17 @@ impl State {
         if node as usize != old || (*node).end < end {
             return false;
         }
-        let Free { end: limit, next } = node.read();
+        let Free {
+            end: limit, next, ..
+        } = node.read();
         self.forget(node);
         if limit - end >= MIN {
             let tail = end as *mut Free;
-            tail.write(Free { end: limit, next });
+            tail.write(Free {
+                end: limit,
+                next,
+                mask: 0,
+            });
             *link = tail;
             allocation.end = end;
             self.reparent(next, tail);

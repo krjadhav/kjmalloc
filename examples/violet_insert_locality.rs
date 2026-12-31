@@ -2,11 +2,13 @@
 //!
 //! Fill a fixed pool with 24-byte allocations (40-byte extents), free
 //! every other one, then free live blocks from one or more distant
-//! clusters. The heap remembers the predecessor of the last inserted
-//! extent as a scan hint; interleaving frees from two far-apart
-//! regions (say UI churn low in the pool and voice/agent churn high
-//! in it) makes that single hint useless for every free, so each
-//! sorted insert scans from the head or from the other region.
+//! clusters. The heap remembers the predecessors of the last two
+//! inserted extents as scan hints, plus sparse checkpoints recorded
+//! during insert scans (one per 8 KiB address bucket). Two hints
+//! cover two interleaved regions (say UI churn low in the pool and
+//! voice/agent churn high in it); checkpoints bound the cases hints
+//! cannot: a third interleaved region and descending teardown,
+//! where every remembered predecessor lies above the next target.
 //!
 //! Each scenario rebuilds the pool, frees one block per region as a
 //! warmup (so cold-cache scans are excluded), resets the scan
@@ -123,19 +125,19 @@ fn main() {
 
     // Control: one region, ascending. The single hint already works.
     scenario("single region ascending", &cluster(A, false), 1);
-    // Two distant regions interleaved: the single hint thrashes.
+    // Two distant regions interleaved: both hints stay useful.
     scenario(
         "two regions interleaved",
         &interleave(&[cluster(A, false), cluster(B, false)]),
         2,
     );
-    // Bound: three regions interleaved.
+    // Three regions interleaved: hints thrash, checkpoints bound it.
     scenario(
         "three regions interleaved",
         &interleave(&[cluster(A, false), cluster(C, false), cluster(B, false)]),
         3,
     );
-    // Limitation: descending frees in one high region scan from the
-    // head each time; a predecessor hint cannot help.
+    // Descending frees in one high region: no predecessor hint can
+    // help, so this measures the checkpoint bucket bound.
     scenario("single region descending", &cluster(B, true), 1);
 }
