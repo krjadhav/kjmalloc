@@ -413,7 +413,7 @@ fn descending_and_three_region_frees_stay_bounded() {
         assert_eq!(heap.stats(), (1, pool_bytes));
 
         // Descending teardown of one high cluster on a rebuilt
-        // checkerboard. The bound is one 8 KiB checkpoint bucket
+        // checkerboard. The bound is one 16 KiB checkpoint bucket
         // of holes (spaced 80 bytes apart), not the pool size.
         let ptrs = build(&heap);
         let mut freed = vec![false; slots];
@@ -429,9 +429,9 @@ fn descending_and_three_region_frees_stay_bounded() {
         #[cfg(feature = "scan-stats")]
         {
             let s = heap.scan_stats();
-            assert!(s.insert_max <= 160, "insert_max={}", s.insert_max);
+            assert!(s.insert_max <= 256, "insert_max={}", s.insert_max);
             assert!(
-                s.insert_scanned <= 160 * 63,
+                s.insert_scanned <= 256 * 63,
                 "insert_scanned={}",
                 s.insert_scanned
             );
@@ -447,6 +447,64 @@ fn descending_and_three_region_frees_stay_bounded() {
         }
         for p in taken {
             heap.dealloc(p, small);
+        }
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 0 && !freed[i] {
+                heap.dealloc(p, small);
+            }
+        }
+        assert_eq!(heap.stats(), (1, pool_bytes));
+    }
+}
+
+#[test]
+fn three_regions_on_a_1mib_pool_stay_bounded() {
+    // Checkpoint alias span must cover a Violet-sized pool: at a
+    // 256 KiB span (32 x 8 KiB) three regions spread across 1 MiB
+    // evicted each other's checkpoints and scanned thousands of
+    // holes per free. The 64 x 16 KiB geometry spans 1 MiB, so
+    // each region keeps its own checkpoint slots.
+    let pool_bytes = 1usize << 20;
+    let slots = pool_bytes / 40;
+    let mut buf = vec![0u64; (pool_bytes + 65536) / 8];
+    let raw = buf.as_mut_ptr() as usize;
+    let base = (raw + 65535) & !65535;
+    let heap = Heap::new();
+    let small = Layout::from_size_align(24, 8).unwrap();
+    unsafe {
+        heap.add(base, pool_bytes);
+        let mut ptrs = Vec::new();
+        for _ in 0..slots {
+            let p = heap.alloc(small);
+            assert!(!p.is_null());
+            ptrs.push(p);
+        }
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 1 {
+                heap.dealloc(p, small);
+            }
+        }
+        let cluster = |start: usize| (0..64).map(|i| start + 2 * i).collect::<Vec<_>>();
+        // Low, middle and high regions, plus spacing that aliased
+        // under the old 256 KiB span is covered by the bench.
+        let clusters = [cluster(1024), cluster(11776), cluster(22528)];
+        let mut freed = vec![false; slots];
+        for c in &clusters {
+            heap.dealloc(ptrs[c[0]], small);
+            freed[c[0]] = true;
+        }
+        #[cfg(feature = "scan-stats")]
+        heap.reset_scan_stats();
+        for i in 1..64 {
+            for c in &clusters {
+                heap.dealloc(ptrs[c[i]], small);
+                freed[c[i]] = true;
+            }
+        }
+        #[cfg(feature = "scan-stats")]
+        {
+            let s = heap.scan_stats();
+            assert!(s.insert_max <= 2, "insert_max={}", s.insert_max);
         }
         for (i, &p) in ptrs.iter().enumerate() {
             if i % 2 == 0 && !freed[i] {

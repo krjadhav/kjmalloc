@@ -34,15 +34,20 @@ const LARGE: usize = 128;
 // requests keep first-fit, which serves them from the first hole.
 const LARGE_REQUEST: usize = 64;
 // Sparse checkpoints into the free list: one remembered node per
-// 8 KiB address bucket, 32 buckets before addresses alias. Insert
-// and resize scans record the nodes they pass, so a later insert
-// below every hint (descending teardown) or in a third distant
-// region can start within a bucket or two of its target instead
-// of at the head. A checkpoint is only a scan start and must lie
-// below the target; an aliased checkpoint a span away is at worst
-// a distant start. State grows by 32 pointers.
-const CHECKPOINT_SHIFT: usize = 13;
-const CHECKPOINTS: usize = 32;
+// 16 KiB address bucket, 64 buckets before addresses alias. The
+// 1 MiB alias span matches a VioletOS service heap budget: at the
+// previous 32 x 8 KiB (256 KiB span) a 1 MiB pool aliased four
+// times, distant regions evicted each other's checkpoints, and
+// three-region frees scanned thousands of holes (see
+// bench/violet.md). Insert and resize scans record the nodes they
+// pass, so a later insert below every hint (descending teardown)
+// or in a third distant region can start within a bucket or two
+// of its target instead of at the head. A checkpoint is only a
+// scan start and must lie below the target; an aliased checkpoint
+// a span away is at worst a distant start. State grows by 64
+// pointers; the wider bucket doubles the descending bound.
+const CHECKPOINT_SHIFT: usize = 14;
+const CHECKPOINTS: usize = 64;
 
 // Both records live in the region. Addresses are exposed by the caller
 // of add. All extents are half-open and aligned to ALIGN.
@@ -54,7 +59,7 @@ struct Free {
     // only its start bucket, so invalidation needs this reverse
     // index instead of scanning every slot when a node leaves
     // the list. Still fits the minimum extent (24 bytes).
-    mask: u32,
+    mask: u64,
 }
 
 struct Allocation {
@@ -254,10 +259,10 @@ impl State {
             return;
         }
         if !old.is_null() {
-            (*old).mask &= !(1u32 << index);
+            (*old).mask &= !(1u64 << index);
         }
         self.checkpoints[index] = node;
-        (*node).mask |= 1u32 << index;
+        (*node).mask |= 1u64 << index;
     }
 
     fn bucket(addr: usize) -> usize {
@@ -294,7 +299,7 @@ impl State {
     // bucket and the one below it are checked. No distance check:
     // a predecessor extent spanning many buckets starts far below
     // the target yet scans in one step, and an aliased checkpoint
-    // a span (256 KiB) below is still a valid, if distant, start
+    // a span (1 MiB) below is still a valid, if distant, start
     // that the greatest-below rule only picks over the head.
     fn hint_before(&self, target: usize) -> *mut Free {
         let mut best: *mut Free = null_mut();
