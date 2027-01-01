@@ -147,3 +147,43 @@ checkpoint maintenance; `violet_worst_case` counts are unchanged
 and `violet_metrics` placement is unchanged apart from a 32-byte
 peak difference (below-threshold 7,464, failures 0, in-place
 640/640 before and after).
+
+## Checkpoint geometry: span must cover the pool (2027-01-01)
+
+The 32 x 8 KiB geometry above aliases every 256 KiB, but a
+VioletOS service heap is budgeted around 1 MiB. New bench
+`violet_checkpoint_span` repeats the checkerboard shapes on a
+1 MiB pool (base aligned to 64 KiB so bucket phase is fixed;
+13,107 holes) with regions spread across the pool, including
+three regions spaced one old span (256 KiB) apart. Geometries
+were compared by rebuilding with different
+`CHECKPOINT_SHIFT`/`CHECKPOINTS` (mask u32 up to 32 buckets,
+u64 at 64; both fit the 24-byte minimum extent). Exact
+nodes/free, descending max in parentheses; local single-region
+frees were 1.00 nodes and ~12.6 ns under every geometry.
+
+| Geometry | Span | State | Three regions | Alias-spaced | Descending |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 x 16 KiB | 256 KiB | 128 B | 3,669.67 (5,375) | 2,270.33 (3,276) | 88.00 (205) |
+| 32 x 8 KiB (was) | 256 KiB | 256 B | 3,669.67 (5,375) | 1,650.93 (3,276) | 47.20 (103) |
+| 64 x 4 KiB | 256 KiB | 512 B | 3,669.67 (5,375) | 1,616.80 (3,276) | 26.60 (52) |
+| 32 x 16 KiB | 512 KiB | 256 B | 1.67 (513) | 1,221.00 (3,276) | 88.00 (205) |
+| 64 x 8 KiB | 512 KiB | 512 B | 1.67 (513) | 963.13 (3,276) | 47.20 (103) |
+| 32 x 32 KiB | 1 MiB | 256 B | 1.00 (1) | 1.00 (1) | 252.00 (410) |
+| 64 x 16 KiB (now) | 1 MiB | 512 B | 1.00 (1) | 1.00 (1) | 88.00 (205) |
+
+Span, not granularity, decides the multi-region cases: every
+256 KiB-span geometry fails identically on three regions
+(3,669.67 nodes/free, ~6.5 us/free) because regions a span
+apart share slots and long scans re-record aliased buckets as
+they pass. A 512 KiB span fixes the spread regions but not
+regions 256 KiB apart. Only a 1 MiB span keeps every region's
+slots distinct across the whole pool. Among 1 MiB spans,
+64 x 16 KiB halves the descending bound of 32 x 32 KiB for
+256 extra state bytes, so it is the shipped geometry; the
+descending bound doubles versus 32 x 8 KiB (88.00 vs 47.20
+nodes/free, max 205 vs 103) while the worst measured free
+falls from 5,375 to 205 nodes. Pools well over 1 MiB still
+alias, now every 1 MiB. A 128 x 8 KiB geometry would keep
+both, but its reverse mask needs 128 bits and no longer fits
+the 24-byte minimum extent.
