@@ -109,3 +109,41 @@ hint's predecessor knowledge: `violet_metrics` churn peak
 failures 0 and in-place resizes 640/640 before and after;
 worst-case checkerboard counts are identical. State grows by one
 pointer; header and API are unchanged.
+
+## Sparse checkpoints for descending and three-region frees
+
+The two-entry hint cache left two unbounded cases in the same
+`violet_insert_locality` bench: three interleaved regions
+(1,024.33 nodes/free) and descending teardown of one high region
+(3,456.00 nodes/free, max 3,583). Insert/resize scans now also
+record sparse checkpoints: one remembered free node per 8 KiB
+address bucket, 32 buckets before addresses alias (256 KiB span),
+keeping the earliest node seen in each bucket plus the predecessor
+extent for the target's bucket (a coalesced cluster spans buckets
+above its start). Insert/resize start from the greatest hint or
+checkpoint below the target, checking only the target's bucket and
+the one below. A checkpoint slot is invalidated through a reverse
+index mask in the free node itself (still fits the 24-byte minimum
+extent), so a node leaving the list clears exactly its slots
+instead of scanning all 32. State grows by 32 pointers; header and
+API are unchanged. Before = main at f9bd532, after = checkpoints,
+same bench, exact counts, median times on a small shared VM.
+
+| Scenario | Nodes/free before | After | Median before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Single region ascending (control) | 1.00 | 1.00 | 11.5 ns | 12.5 ns |
+| Two regions interleaved | 1.00 | 1.00 | 11.4 ns | 12.5 ns |
+| Three regions interleaved | 1,024.33 | 1.00 | ~1,447 ns | 12.5 ns |
+| Single region descending | 3,456.00 | ~49-55 (max 103) | ~4,747 ns | ~92-103 ns |
+
+Descending is bounded by one bucket of holes (8 KiB / 80-byte hole
+spacing, max 103 examined) rather than made constant; the exact
+average depends on pool-base alignment within a bucket.
+Checkpoints alias every 256 KiB: a checkpoint recorded for an
+aliased bucket is at worst a distant scan start, never incorrect,
+but regions separated by a multiple of the span can thrash slots
+and fall back toward hint/head scans. Local frees pay ~1 ns for
+checkpoint maintenance; `violet_worst_case` counts are unchanged
+and `violet_metrics` placement is unchanged apart from a 32-byte
+peak difference (below-threshold 7,464, failures 0, in-place
+640/640 before and after).

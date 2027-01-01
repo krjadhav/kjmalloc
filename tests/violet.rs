@@ -352,3 +352,107 @@ fn interleaved_distant_frees_stay_bounded() {
         assert_eq!(heap.stats(), (1, pool_bytes));
     }
 }
+
+#[test]
+fn descending_and_three_region_frees_stay_bounded() {
+    // Two insert hints cannot cover three interleaved regions, and
+    // no predecessor hint helps descending frees (every hint lies
+    // above the next target). Sparse checkpoints recorded during
+    // insert scans must bound both, and must not dangle when the
+    // extents they point at are allocated through afterwards.
+    let slots = 4096usize;
+    let pool_bytes = slots * 40;
+    let mut pool = vec![0u64; pool_bytes / 8];
+    let base = pool.as_mut_ptr() as usize;
+    let heap = Heap::new();
+    let small = Layout::from_size_align(24, 8).unwrap();
+    unsafe {
+        heap.add(base, pool_bytes);
+        let build = |heap: &Heap| {
+            let mut ptrs = Vec::new();
+            for _ in 0..slots {
+                let p = heap.alloc(small);
+                assert!(!p.is_null());
+                ptrs.push(p);
+            }
+            for (i, &p) in ptrs.iter().enumerate() {
+                if i % 2 == 1 {
+                    heap.dealloc(p, small);
+                }
+            }
+            ptrs
+        };
+
+        // Three distant clusters freed round-robin, ascending.
+        let ptrs = build(&heap);
+        let cluster = |start: usize| (0..64).map(|i| start + 2 * i).collect::<Vec<_>>();
+        let clusters = [cluster(512), cluster(1920), cluster(3328)];
+        let mut freed = vec![false; slots];
+        for c in &clusters {
+            heap.dealloc(ptrs[c[0]], small);
+            freed[c[0]] = true;
+        }
+        #[cfg(feature = "scan-stats")]
+        heap.reset_scan_stats();
+        for i in 1..64 {
+            for c in &clusters {
+                heap.dealloc(ptrs[c[i]], small);
+                freed[c[i]] = true;
+            }
+        }
+        #[cfg(feature = "scan-stats")]
+        {
+            let s = heap.scan_stats();
+            assert!(s.insert_max <= 2, "insert_max={}", s.insert_max);
+        }
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 0 && !freed[i] {
+                heap.dealloc(p, small);
+            }
+        }
+        assert_eq!(heap.stats(), (1, pool_bytes));
+
+        // Descending teardown of one high cluster on a rebuilt
+        // checkerboard. The bound is one 8 KiB checkpoint bucket
+        // of holes (spaced 80 bytes apart), not the pool size.
+        let ptrs = build(&heap);
+        let mut freed = vec![false; slots];
+        let descending: Vec<usize> = (0..64).map(|i| 3328 + 2 * (63 - i)).collect();
+        heap.dealloc(ptrs[descending[0]], small);
+        freed[descending[0]] = true;
+        #[cfg(feature = "scan-stats")]
+        heap.reset_scan_stats();
+        for &slot in &descending[1..] {
+            heap.dealloc(ptrs[slot], small);
+            freed[slot] = true;
+        }
+        #[cfg(feature = "scan-stats")]
+        {
+            let s = heap.scan_stats();
+            assert!(s.insert_max <= 160, "insert_max={}", s.insert_max);
+            assert!(
+                s.insert_scanned <= 160 * 63,
+                "insert_scanned={}",
+                s.insert_scanned
+            );
+        }
+
+        // Allocate through checkpoint extents, then free everything:
+        // no checkpoint may dangle into a live allocation.
+        let mut taken = Vec::new();
+        for _ in 0..600 {
+            let p = heap.alloc(small);
+            assert!(!p.is_null());
+            taken.push(p);
+        }
+        for p in taken {
+            heap.dealloc(p, small);
+        }
+        for (i, &p) in ptrs.iter().enumerate() {
+            if i % 2 == 0 && !freed[i] {
+                heap.dealloc(p, small);
+            }
+        }
+        assert_eq!(heap.stats(), (1, pool_bytes));
+    }
+}
