@@ -4,7 +4,7 @@
 //! every other one, then free live blocks from one or more distant
 //! clusters. The heap remembers the predecessors of the last two
 //! inserted extents as scan hints, plus sparse checkpoints recorded
-//! during insert scans (one per 16 KiB address bucket). Two hints
+//! during insert scans (one per 8 KiB address bucket). Two hints
 //! cover two interleaved regions (say UI churn low in the pool and
 //! voice/agent churn high in it); checkpoints bound the cases hints
 //! cannot: a third interleaved region and descending teardown,

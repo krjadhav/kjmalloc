@@ -170,7 +170,7 @@ frees were 1.00 nodes and ~12.6 ns under every geometry.
 | 32 x 16 KiB | 512 KiB | 256 B | 1.67 (513) | 1,221.00 (3,276) | 88.00 (205) |
 | 64 x 8 KiB | 512 KiB | 512 B | 1.67 (513) | 963.13 (3,276) | 47.20 (103) |
 | 32 x 32 KiB | 1 MiB | 256 B | 1.00 (1) | 1.00 (1) | 252.00 (410) |
-| 64 x 16 KiB (now) | 1 MiB | 512 B | 1.00 (1) | 1.00 (1) | 88.00 (205) |
+| 64 x 16 KiB (was) | 1 MiB | 512 B | 1.00 (1) | 1.00 (1) | 88.00 (205) |
 
 Span, not granularity, decides the multi-region cases: every
 256 KiB-span geometry fails identically on three regions
@@ -187,3 +187,55 @@ falls from 5,375 to 205 nodes. Pools well over 1 MiB still
 alias, now every 1 MiB. A 128 x 8 KiB geometry would keep
 both, but its reverse mask needs 128 bits and no longer fits
 the 24-byte minimum extent.
+
+## 128 x 8 KiB via a slot-range reverse index (2027-01-02)
+
+128 x 8 KiB keeps the 1 MiB span and halves the descending
+bound, but a 128-bit reverse mask does not fit the 24-byte
+minimum extent. Alternatives measured on the same benches
+(exact counts; median times, small shared VM):
+
+- Forget scans all 128 slots (no reverse index): counts are
+  right (descending 47.20, max 103) but forget runs on every
+  alloc that takes a node and every coalescing free, so local
+  frees go 12.6 -> ~48-81 ns, the worst-case small cycle
+  ~23 -> ~52 ns, and `violet_metrics` churn ~4.9 -> ~20.6 ms.
+- Generation counters: a global epoch bumped on forget would
+  invalidate every checkpoint on every coalescing free --
+  exactly the descending-teardown case checkpoints exist for;
+  per-slot generations cannot be validated without
+  dereferencing a pointer into a live allocation.
+- Packed slot indices (8 x u8 in the mask's bytes): a node
+  really holds more than eight slots -- mask popcount reached
+  64 in `violet_checkpoint_span`, 21 in `violet_insert_locality`,
+  11 in `violet_worst_case`, 7 in `violet_metrics` under the
+  old geometry -- so a cap of eight would refuse or evict
+  live checkpoints for spanning extents.
+
+Shipped instead: the reverse index is a slot *range*
+(base + len, two bytes, modulo 128). The slots a node is
+recorded for form a near-contiguous run (its own bucket plus
+target buckets above it), so the range covers all 128 slots
+with no refusals; gaps are harmless because forget only
+clears slots still pointing at the node, which also removes
+the need to update the previous checkpoint on overwrite.
+Forget scans the range: mean 0.33 slots in
+`violet_checkpoint_span`, max range at forget 3 there and 70
+in `violet_metrics` (a spanning extent, once). Extent size is
+unchanged (24 bytes, asserted in a unit test); checkpoint
+state grows 512 -> 1,024 bytes. No API change.
+
+| Scenario (1 MiB span bench) | 64 x 16 KiB | 128 x 8 KiB |
+| --- | ---: | ---: |
+| Single / two / three / alias regions | 1.00 | 1.00 |
+| Single region descending | 88.00 (max 205), ~151 ns | 47.20 (max 103), ~92 ns |
+| Local single-region free | 1.00, ~12.6 ns | 1.00, ~13.4 ns |
+
+`violet_insert_locality` descending improves 116.43 ->
+55.23 nodes/free (max 205 -> 103); other shapes stay 1.00.
+`violet_worst_case` counts are unchanged and times are within
+noise (~23 ns small cycle); `violet_metrics` placement is
+unchanged within run variance (peak ~63.15 MB, failures 0,
+in-place 640/640). Pools well over 1 MiB still alias, every
+1 MiB; the next geometry step would need a span decision
+against a larger service budget, not a wider mask.
