@@ -34,32 +34,44 @@ const LARGE: usize = 128;
 // requests keep first-fit, which serves them from the first hole.
 const LARGE_REQUEST: usize = 64;
 // Sparse checkpoints into the free list: one remembered node per
-// 16 KiB address bucket, 64 buckets before addresses alias. The
-// 1 MiB alias span matches a VioletOS service heap budget: at the
-// previous 32 x 8 KiB (256 KiB span) a 1 MiB pool aliased four
-// times, distant regions evicted each other's checkpoints, and
-// three-region frees scanned thousands of holes (see
+// 8 KiB address bucket, 128 buckets before addresses alias. The
+// 1 MiB alias span matches a VioletOS service heap budget: at
+// 32 x 8 KiB (256 KiB span) a 1 MiB pool aliased four times,
+// distant regions evicted each other's checkpoints, and
+// three-region frees scanned thousands of holes; 64 x 16 KiB
+// kept the span but doubled the descending bound (see
 // bench/violet.md). Insert and resize scans record the nodes they
 // pass, so a later insert below every hint (descending teardown)
 // or in a third distant region can start within a bucket or two
 // of its target instead of at the head. A checkpoint is only a
 // scan start and must lie below the target; an aliased checkpoint
-// a span away is at worst a distant start. State grows by 64
-// pointers; the wider bucket doubles the descending bound.
-const CHECKPOINT_SHIFT: usize = 14;
-const CHECKPOINTS: usize = 64;
+// a span away is at worst a distant start. State grows by 128
+// pointers; the 8 KiB bucket bounds descending frees by the
+// holes in one bucket.
+const CHECKPOINT_SHIFT: usize = 13;
+const CHECKPOINTS: usize = 128;
 
 // Both records live in the region. Addresses are exposed by the caller
 // of add. All extents are half-open and aligned to ALIGN.
 struct Free {
     end: usize,
     next: *mut Free,
-    // Checkpoint slots pointing at this node, one bit per slot.
+    // Checkpoint slots that may point at this node, as a range:
+    // slots (slot_base .. slot_base + slot_len) modulo CHECKPOINTS.
     // A node may be recorded for buckets its extent spans, not
-    // only its start bucket, so invalidation needs this reverse
-    // index instead of scanning every slot when a node leaves
-    // the list. Still fits the minimum extent (24 bytes).
-    mask: u64,
+    // only its start bucket -- a coalesced extent spanning the
+    // pool held all 64 slots under the previous geometry -- so
+    // invalidation needs this reverse index instead of scanning
+    // every slot when a node leaves the list (measured ~4x on
+    // local frees), and a 128-bit mask no longer fits the
+    // minimum extent. The slots a node is recorded for form a
+    // near-contiguous run (its own bucket plus target buckets
+    // above it), so base+len in two bytes covers all 128 slots;
+    // gaps in the range are harmless because forget only clears
+    // slots that still point at the node. Still fits the
+    // minimum extent (24 bytes).
+    slot_base: u8,
+    slot_len: u8,
 }
 
 struct Allocation {
@@ -238,31 +250,47 @@ impl State {
                 *hint = null_mut();
             }
         }
-        let mut mask = (*node).mask;
-        while mask != 0 {
-            let index = mask.trailing_zeros() as usize;
+        for i in 0..(*node).slot_len as usize {
+            let index = ((*node).slot_base as usize + i) & (CHECKPOINTS - 1);
             if self.checkpoints[index] == node {
                 self.checkpoints[index] = null_mut();
             }
-            mask &= mask - 1;
         }
-        (*node).mask = 0;
+        (*node).slot_len = 0;
     }
 
     // Point a checkpoint slot at a node still in the free list,
-    // keeping the node's reverse-index mask in sync. The previous
-    // checkpoint, if any, is likewise still in the list: forget
-    // clears its slots when it leaves.
+    // extending the node's reverse-index range to cover the slot.
+    // The previous checkpoint, if any, is likewise still in the
+    // list: its range still covers the slot, but forget only
+    // clears slots that still point at it, so no removal is
+    // needed here. A range can cover every slot, so extension
+    // never refuses; it only widens what forget scans, by the
+    // shorter way around the slot ring.
     unsafe fn record(&mut self, index: usize, node: *mut Free) {
-        let old = self.checkpoints[index];
-        if old == node {
+        if self.checkpoints[index] == node {
             return;
         }
-        if !old.is_null() {
-            (*old).mask &= !(1u64 << index);
+        let base = (*node).slot_base as usize;
+        let len = (*node).slot_len as usize;
+        if len == 0 {
+            (*node).slot_base = index as u8;
+            (*node).slot_len = 1;
+        } else if (index + CHECKPOINTS - base) & (CHECKPOINTS - 1) >= len {
+            // Not covered yet: extend forward past the range end
+            // or backward from its base, whichever adds fewer
+            // gap slots for forget to scan.
+            let forward =
+                (index + CHECKPOINTS - ((base + len) & (CHECKPOINTS - 1))) & (CHECKPOINTS - 1);
+            let backward = (base + CHECKPOINTS - index) & (CHECKPOINTS - 1);
+            if forward < backward {
+                (*node).slot_len = (len + forward + 1) as u8;
+            } else {
+                (*node).slot_base = index as u8;
+                (*node).slot_len = (len + backward) as u8;
+            }
         }
         self.checkpoints[index] = node;
-        (*node).mask |= 1u64 << index;
     }
 
     fn bucket(addr: usize) -> usize {
@@ -401,7 +429,12 @@ impl State {
             self.note(prev, if before_known { before } else { prev });
         } else {
             let node = start as *mut Free;
-            node.write(Free { end, next, mask: 0 });
+            node.write(Free {
+                end,
+                next,
+                slot_base: 0,
+                slot_len: 0,
+            });
             if prev.is_null() {
                 self.head = node;
             } else {
@@ -454,7 +487,8 @@ impl State {
                     tail.write(Free {
                         end: limit,
                         next,
-                        mask: 0,
+                        slot_base: 0,
+                        slot_len: 0,
                     });
                     next = tail;
                     self.blocks += 1;
@@ -465,7 +499,8 @@ impl State {
                     node.write(Free {
                         end: start,
                         next,
-                        mask: 0,
+                        slot_base: 0,
+                        slot_len: 0,
                     });
                     self.reparent(next, node);
                     self.note(node, prev);
@@ -522,7 +557,8 @@ impl State {
                 tail.write(Free {
                     end: limit,
                     next,
-                    mask: 0,
+                    slot_base: 0,
+                    slot_len: 0,
                 });
                 next = tail;
                 self.blocks += 1;
@@ -535,7 +571,8 @@ impl State {
                 node.write(Free {
                     end: start,
                     next,
-                    mask: (*node).mask,
+                    slot_base: (*node).slot_base,
+                    slot_len: (*node).slot_len,
                 });
                 if self.big == node && start - base < LARGE {
                     self.big = null_mut();
@@ -614,7 +651,8 @@ impl State {
             tail.write(Free {
                 end: limit,
                 next,
-                mask: 0,
+                slot_base: 0,
+                slot_len: 0,
             });
             *link = tail;
             allocation.end = end;
@@ -663,5 +701,90 @@ unsafe impl GlobalAlloc for Heap {
             self.dealloc(p, old);
         }
         q
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node() -> Free {
+        Free {
+            end: 0,
+            next: null_mut(),
+            slot_base: 0,
+            slot_len: 0,
+        }
+    }
+
+    #[test]
+    fn free_node_fits_minimum_extent() {
+        assert!(size_of::<Free>() <= MIN);
+    }
+
+    #[test]
+    fn checkpoint_range_wraps_and_forget_clears_it() {
+        let mut state = State::EMPTY;
+        let mut a = node();
+        let a = &raw mut a;
+        unsafe {
+            for index in [126, 127, 0, 1] {
+                state.record(index, a);
+                assert_eq!(state.checkpoints[index], a);
+            }
+            state.forget(a);
+            for index in [126, 127, 0, 1] {
+                assert!(state.checkpoints[index].is_null());
+            }
+            assert_eq!((*a).slot_len, 0);
+        }
+    }
+
+    #[test]
+    fn forget_keeps_slots_overwritten_by_another_node() {
+        let mut state = State::EMPTY;
+        let (mut a, mut b) = (node(), node());
+        let (a, b) = (&raw mut a, &raw mut b);
+        unsafe {
+            state.record(5, a);
+            state.record(5, b);
+            state.forget(a);
+            assert_eq!(state.checkpoints[5], b);
+            state.forget(b);
+            assert!(state.checkpoints[5].is_null());
+        }
+    }
+
+    #[test]
+    fn spanning_node_holds_more_slots_than_a_packed_list() {
+        // A coalesced extent spanning the pool is recorded for
+        // buckets across its span -- far more than the eight
+        // indices a packed list in the same bytes could hold.
+        let mut state = State::EMPTY;
+        let mut a = node();
+        let a = &raw mut a;
+        unsafe {
+            for index in 0..100 {
+                state.record(index, a);
+            }
+            assert_eq!((*a).slot_len, 100);
+            state.forget(a);
+            assert!(state.checkpoints.iter().all(|slot| slot.is_null()));
+        }
+    }
+
+    #[test]
+    fn distant_slots_extend_range_by_the_shorter_way() {
+        let mut state = State::EMPTY;
+        let mut a = node();
+        let a = &raw mut a;
+        unsafe {
+            state.record(0, a);
+            state.record(64, a);
+            assert_eq!((*a).slot_len, 65);
+            state.forget(a);
+            assert!(state.checkpoints[0].is_null());
+            assert!(state.checkpoints[64].is_null());
+        }
     }
 }

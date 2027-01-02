@@ -3,22 +3,24 @@
 //! Sparse checkpoints (src/violet.rs) remember one free-list node per
 //! address bucket; bucket width times bucket count is the alias
 //! span, beyond which addresses share a checkpoint slot. The
-//! current geometry is 32 buckets of 8 KiB (256 KiB span, 256 bytes
-//! of checkpoint state). A VioletOS service heap is budgeted around
-//! 1 MiB, four spans, so distant regions of one pool can alias into
-//! the same slots and evict each other's checkpoints. This example
-//! measures that geometry question: same checkerboard fragmentation
-//! as `violet_insert_locality`, but a 1 MiB pool, regions spread
-//! across the whole pool, and three regions spaced one current span
-//! (256 KiB) apart so they alias under the current geometry.
+//! current geometry is 128 buckets of 8 KiB (1 MiB span, 1 KiB of
+//! checkpoint state): span must cover the pool or distant regions
+//! alias into the same slots and evict each other's checkpoints,
+//! and bucket width bounds descending frees. A VioletOS service
+//! heap is budgeted around 1 MiB. This example measures that
+//! geometry question: same checkerboard fragmentation as
+//! `violet_insert_locality`, but a 1 MiB pool, regions spread
+//! across the whole pool, and three regions spaced 256 KiB apart
+//! so they aliased under the old 256 KiB span.
 //!
 //! The pool base is aligned to 64 KiB so bucket phase is identical
 //! across geometries and runs; counts are exact (scan-stats), times
 //! are median per-free batch means, scale only on a shared VM.
 //! Rebuild with different CHECKPOINT_SHIFT/CHECKPOINTS in
 //! src/violet.rs to compare geometries; state cost is
-//! CHECKPOINTS * 8 bytes of checkpoint pointers (plus the reverse
-//! mask in each free node: u32 up to 32 buckets, u64 up to 64).
+//! CHECKPOINTS * 8 bytes of checkpoint pointers (plus a two-byte
+//! reverse-index slot range in each free node, which is what
+//! lets 128 buckets fit the 24-byte minimum extent).
 //!
 //! Run: `cargo run --release --features scan-stats \
 //!         --example violet_checkpoint_span`

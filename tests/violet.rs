@@ -413,7 +413,7 @@ fn descending_and_three_region_frees_stay_bounded() {
         assert_eq!(heap.stats(), (1, pool_bytes));
 
         // Descending teardown of one high cluster on a rebuilt
-        // checkerboard. The bound is one 16 KiB checkpoint bucket
+        // checkerboard. The bound is one 8 KiB checkpoint bucket
         // of holes (spaced 80 bytes apart), not the pool size.
         let ptrs = build(&heap);
         let mut freed = vec![false; slots];
@@ -429,9 +429,9 @@ fn descending_and_three_region_frees_stay_bounded() {
         #[cfg(feature = "scan-stats")]
         {
             let s = heap.scan_stats();
-            assert!(s.insert_max <= 256, "insert_max={}", s.insert_max);
+            assert!(s.insert_max <= 128, "insert_max={}", s.insert_max);
             assert!(
-                s.insert_scanned <= 256 * 63,
+                s.insert_scanned <= 128 * 63,
                 "insert_scanned={}",
                 s.insert_scanned
             );
@@ -462,7 +462,7 @@ fn three_regions_on_a_1mib_pool_stay_bounded() {
     // Checkpoint alias span must cover a Violet-sized pool: at a
     // 256 KiB span (32 x 8 KiB) three regions spread across 1 MiB
     // evicted each other's checkpoints and scanned thousands of
-    // holes per free. The 64 x 16 KiB geometry spans 1 MiB, so
+    // holes per free. The 128 x 8 KiB geometry spans 1 MiB, so
     // each region keeps its own checkpoint slots.
     let pool_bytes = 1usize << 20;
     let slots = pool_bytes / 40;
